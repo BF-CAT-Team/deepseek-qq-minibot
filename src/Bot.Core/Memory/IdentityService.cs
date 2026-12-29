@@ -56,6 +56,9 @@ public sealed class IdentityService
     private readonly object _gate = new();
     private readonly Dictionary<(string ChatId, string OpenId), PersonRef> _cache = new();
 
+    /// <summary>正式改名成功后通知跨来源协调器同步同名人物。订阅者失败不能回滚本库已经成功的改名。</summary>
+    public event Action<PersonRow, string, string>? NameChanged;
+
     public IdentityService(Db db, ConfigService config, IClock clock, MemoryOpLog opLog)
     {
         _db = db;
@@ -397,6 +400,14 @@ public sealed class IdentityService
 
         // 名字变了，历史事件/人物记忆里还在用旧称呼（群友30、旧名字）的地方一起换掉。
         ReplaceNameReferences(personId, oldNames, name);
+        try
+        {
+            NameChanged?.Invoke(row, name, nameSource);
+        }
+        catch
+        {
+            // 同步另一来源失败时本库仍是已经提交的事实；协调器会记录错误，由上层管理界面提示重试。
+        }
 
         return new NameChangeResult(true, true, name, $"名字已改为「{name}」", GetPerson(personId) ?? row);
     }

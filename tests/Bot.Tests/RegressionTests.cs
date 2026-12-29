@@ -85,7 +85,7 @@ public sealed class RegressionTests
     {
         await using var h = new Harness();
         h.Model.Reply = request => IsSummaryRequest(request)
-            ? "NEW_EVENT|群友01|昨天下午|本地测试群|聚餐,火锅|约在周五晚上七点"
+            ? "MOOD|普通|1\nSELF_KEEP\nNEW_EVENT|群友01|昨天下午|本地测试群|聚餐,火锅|约在周五晚上七点|trivia"
             : "六点半吧，老地方？";
 
         await h.TurnAsync("明天几点集合？");

@@ -8,7 +8,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Bot.QQ;
 
 /// <summary>官方机器人适配器。能力上只收 @ 消息（群）与全部单聊消息。</summary>
-public sealed class QqChatAdapter : IChatAdapter
+public sealed class QqChatAdapter : IChatAdapter, IInboundImageSource
 {
     private readonly QqApi _api;
     private readonly QqGateway _gateway;
@@ -123,6 +123,17 @@ public sealed class QqChatAdapter : IChatAdapter
         _log.LogInformation("启动 QQ 官方机器人网关");
         _run = RunSupervisedAsync(cancellationToken);
         return Task.CompletedTask;
+    }
+
+    /// <summary>运行时后台 OCR 任务调用；这里只按平台地址取图，失败返回 null，由运行时按“没有图片”处理。</summary>
+    public async Task<byte[]?> LoadImageAsync(IncomingImage image, CancellationToken cancellationToken)
+    {
+        if (image is null || string.IsNullOrWhiteSpace(image.Url))
+        {
+            return null;
+        }
+
+        return await _api.DownloadImageAsync(image.Url, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

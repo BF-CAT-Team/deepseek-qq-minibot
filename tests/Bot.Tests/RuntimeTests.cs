@@ -527,6 +527,98 @@ public sealed class RuntimeTests
     }
 
     [Fact]
+    public async Task SplitBubbles_SentTextDropsTrailingPeriodAndSemicolon_HistoryKeepsThem()
+    {
+        await using var h = new Harness();
+        h.Model.Reply = _ => "好的。我六点到；你先去占座。你到了吗？到了！记得占座。";
+
+        await h.TurnAsync("在吗");
+
+        // 发出：前两条末尾的 。／； 去掉；超出 3 条上限并进最后一条的内部标点保留，只去整条末尾的句号。
+        var sent = h.Adapter.Sent.Where(m => m.Sticker is null).Select(m => m.Content).ToArray();
+        Assert.Equal(
+            new[] { "好的", "我六点到", "你先去占座。你到了吗？到了！记得占座" },
+            sent);
+
+        // 历史仍保留原标点，下一轮模型看到的是带标点的版本。
+        var history = h.Db.Query(
+            "SELECT content FROM session_turn WHERE role='assistant' ORDER BY seq",
+            reader => reader.GetString(0));
+        Assert.Equal("好的。\n我六点到；\n你先去占座。你到了吗？到了！记得占座。", Assert.Single(history));
+    }
+
+    [Fact]
+    public async Task SplitBubbles_KeepsEllipsisExclamationAndQuestionMarks_OnlyDropsPeriodAndSemicolon()
+    {
+        await using var h = new Harness();
+        h.Model.Reply = _ => "这个嘛……我到了;你呢？太好了！";
+
+        await h.TurnAsync("在吗");
+
+        var sent = h.Adapter.Sent.Where(m => m.Sticker is null).Select(m => m.Content).ToArray();
+        Assert.Equal(new[] { "这个嘛……", "我到了", "你呢？太好了！" }, sent);
+
+        var history = h.Db.Query(
+            "SELECT content FROM session_turn WHERE role='assistant' ORDER BY seq",
+            reader => reader.GetString(0));
+        Assert.Equal("这个嘛……\n我到了;\n你呢？太好了！", Assert.Single(history));
+    }
+
+    [Fact]
+    public async Task SplitBubbles_MergedFragments_KeepInternalPeriod()
+    {
+        await using var h = new Harness();
+        h.Model.Reply = _ => "嗯。好。我马上去。";
+
+        await h.TurnAsync("在吗");
+
+        // "嗯。好。" 合并成一条后，只去末尾句号，中间的句号保留。
+        var sent = h.Adapter.Sent.Where(m => m.Sticker is null).Select(m => m.Content).ToArray();
+        Assert.Equal(new[] { "嗯。好", "我马上去" }, sent);
+    }
+
+    [Fact]
+    public async Task SingleBubble_KeepsTrailingPunctuation()
+    {
+        await using var h = new Harness();
+        h.Model.Reply = _ => "六点半见。";
+
+        var reply = await h.TurnAsync("在吗");
+
+        Assert.Equal("六点半见。", reply);
+        Assert.Equal("六点半见。", Assert.Single(h.Adapter.Sent, m => m.Sticker is null).Content);
+    }
+
+    [Fact]
+    public async Task SplitDisabled_KeepsTrailingPunctuation()
+    {
+        await using var h = new Harness(tweakParameters: p => p["split_bubbles"] = false);
+        h.Model.Reply = _ => "好的。我六点到。";
+
+        await h.TurnAsync("在吗");
+
+        Assert.Equal("好的。我六点到。", Assert.Single(h.Adapter.Sent, m => m.Sticker is null).Content);
+    }
+
+    [Fact]
+    public void Delivery_StripBubbleTail_OnlyRemovesTrailingPeriodsAndSemicolons()
+    {
+        Assert.Equal("好的", Delivery.StripBubbleTail("好的。。；;"));
+        Assert.Equal("好的", Delivery.StripBubbleTail("好的。"));
+        Assert.Equal("好的", Delivery.StripBubbleTail("好的；"));
+        Assert.Equal("好的", Delivery.StripBubbleTail("好的;"));
+        Assert.Equal("好的！？", Delivery.StripBubbleTail("好的！？"));
+        Assert.Equal("好的。！", Delivery.StripBubbleTail("好的。！"));
+        Assert.Equal("这个嘛……", Delivery.StripBubbleTail("这个嘛……"));
+        Assert.Equal("好，", Delivery.StripBubbleTail("好，"));
+        Assert.Equal("", Delivery.StripBubbleTail(""));
+
+        // 整条只有标点时保留原样，避免发出空气泡。
+        Assert.Equal("。", Delivery.StripBubbleTail("。"));
+        Assert.Equal("；;", Delivery.StripBubbleTail("；;"));
+    }
+
+    [Fact]
     public void Delivery_StripsReplyPrefixAndMention()
     {
         var cfg = new EffectiveConfig(ConfigResolver.Resolve(Presets.Balanced, null, null));

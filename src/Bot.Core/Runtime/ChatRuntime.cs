@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Bot.Core.Abstractions;
 using Bot.Core.Config;
 using Bot.Core.Domain;
 using Bot.Core.Llm;
 using Bot.Core.Memory;
+using Bot.Core.Search;
 using Bot.Core.Text;
+using Bot.Core.Vision;
 using Microsoft.Extensions.Logging;
 
 namespace Bot.Core.Runtime;
@@ -27,14 +30,21 @@ public sealed class ChatRuntime : IAsyncDisposable
     private readonly SessionManager _sessions;
     private readonly RequestLogStore _requestLog;
     private readonly SummaryRecordStore _summaryRecords;
+    private readonly ToolTraceStore _toolTraces;
     private readonly WalStore _wal;
     private readonly SummaryApplier _summaryApplier;
     private readonly TokenEstimator _estimator;
     private readonly IChatAdapter _adapter;
     private readonly ModelProvider _models;
+    private readonly WebSearchProvider? _webSearch;
     private readonly ILogger<ChatRuntime> _log;
     private readonly TriggerEngine _trigger;
     private readonly StickerStore? _stickers;
+    private readonly UnifiedMemoryView? _memoryView;
+    private readonly MindStateStore _mind;
+    private readonly IOcrEngine? _ocr;
+    private readonly ConditionalWeakTable<IncomingMessage, Task<string?>> _ocrTasks = new();
+    private string? _archiveLastDay;
 
     private readonly ConcurrentDictionary<string, ChatState> _chats = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _cts = new();
@@ -58,7 +68,11 @@ public sealed class ChatRuntime : IAsyncDisposable
         ModelProvider models,
         ILogger<ChatRuntime>? log = null,
         TriggerEngine? trigger = null,
-        StickerStore? stickers = null)
+        StickerStore? stickers = null,
+        UnifiedMemoryView? memoryView = null,
+        MindStateStore? mind = null,
+        IOcrEngine? ocr = null,
+        WebSearchProvider? webSearch = null)
     {
         _db = db;
         _clock = clock;
@@ -70,13 +84,18 @@ public sealed class ChatRuntime : IAsyncDisposable
         _sessions = sessions;
         _requestLog = requestLog;
         _summaryRecords = new SummaryRecordStore(db);
+        _toolTraces = new ToolTraceStore(db);
         _wal = wal;
         _summaryApplier = summaryApplier;
         _estimator = estimator;
         _adapter = adapter;
         _models = models;
+        _webSearch = webSearch;
         _trigger = trigger ?? new TriggerEngine();
         _stickers = stickers;
+        _memoryView = memoryView;
+        _mind = mind ?? new MindStateStore(db);
+        _ocr = ocr;
         _log = log ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<ChatRuntime>.Instance;
     }
 
@@ -136,17 +155,29 @@ public sealed class ChatRuntime : IAsyncDisposable
         }
     }
 
-    /// <summary>入站入口。适配器必须尽快返回，重活丢给调度循环。</summary>
+    /// <summary>
+    /// 入站入口。适配器必须尽快返回：图片 OCR 在后台任务里做，不阻塞网关的 WebSocket 接收循环。
+    /// </summary>
     public Task EnqueueAsync(IncomingMessage message)
     {
         var cfg = _config.ForChat(message.ChatId);
 
-        // 长度闸门：超长文本（粘贴的文章/日志/整段聊天记录）整条丢弃。
+        // 长度闸门（只管人打的文字；OCR 文字有独立上限）：超长文本整条丢弃。
         // 放在最前面，确保它不建档、不进 message 表、不进 Recent/Unseen/Pending，也不触发回复。
         if (!message.IsSelf && cfg.MaxMessageChars > 0 && message.Content.Length > cfg.MaxMessageChars)
         {
             _log.LogInformation("[{Chat}] 聊天内容过长（{Length} 字 > 上限 {Limit}），已过滤：{Preview}",
                 Mask(message.ChatId), message.Content.Length, cfg.MaxMessageChars, ClipForLog(message.Content, 40));
+            return Task.CompletedTask;
+        }
+
+        // 屏蔽词闸门：消息里含任一屏蔽词/字符就整条丢弃。和长度闸门同一层级、同一个理由——
+        // 只在组装 prompt 时剔除是不够的：Recent / Unseen / Pending / message 表都会把它带进
+        // 回填、主动接话和总结，所以必须在入站这一处就拦住。
+        if (!message.IsSelf && MatchBlockedKeyword(cfg.BlockedKeywords, message.Content, out var blocked))
+        {
+            _log.LogInformation("[{Chat}] 命中屏蔽词「{Word}」，已过滤：{Preview}",
+                Mask(message.ChatId), blocked, ClipForLog(message.Content, 40));
             return Task.CompletedTask;
         }
 
@@ -156,13 +187,228 @@ public sealed class ChatRuntime : IAsyncDisposable
             return HandleNameCommandAsync(message, requestedName);
         }
 
-        // 纯表情 / 纯占位符（[表情]）不进入任何缓冲、历史或数据库。
-        if (TriggerEngine.IsOnlyNoise(message.Content))
+        var typedMeaningful = !TriggerEngine.IsOnlyNoise(message.Content);
+        var canOcr = !message.IsSelf
+                     && message.Images.Count > 0
+                     && cfg.ImageOcrEnabled
+                     && _adapter is IInboundImageSource
+                     && _ocr is { IsAvailable: true };
+
+        if (!typedMeaningful)
         {
-            _log.LogInformation("[{Chat}] 收到纯表情/占位内容，已忽略", Mask(message.ChatId));
+            if (canOcr)
+            {
+                // 纯图消息：先 OCR，只有识别出可读文字才入站；失败/空/超时=这条消息从未存在。
+                var task = ScheduleOcr(message, cfg);
+                _ = CompletePureImageAsync(message, task);
+                return Task.CompletedTask;
+            }
+
+            if (message.Images.Count > 0 && cfg.ImageOcrEnabled && _ocr is { } engine && !engine.IsAvailable)
+            {
+                _log.LogWarning("[{Chat}] 图片 OCR 引擎不可用，纯图片消息已忽略：{Status}",
+                    Mask(message.ChatId), engine.Status);
+            }
+            else
+            {
+                _log.LogInformation("[{Chat}] 收到纯表情/占位内容，已忽略", Mask(message.ChatId));
+            }
+
             return Task.CompletedTask;
         }
 
+        if (canOcr)
+        {
+            // 带文字的消息立刻入站，OCR 结果稍后补到消息上；组装前只等一个短窗口，超时按仅文字处理。
+            ScheduleOcr(message, cfg);
+        }
+
+        return IngestAsync(message);
+    }
+
+    private async Task CompletePureImageAsync(IncomingMessage message, Task<string?> ocrTask)
+    {
+        try
+        {
+            var text = await ocrTask.ConfigureAwait(false);
+            if (string.IsNullOrEmpty(text))
+            {
+                _log.LogInformation("[{Chat}] 图片没有可读文字/识别失败，按没有收到图片处理", Mask(message.ChatId));
+                return;
+            }
+
+            if (_cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            await IngestAsync(message).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning("[{Chat}] 纯图消息处理失败，已丢弃：{Error}", Mask(message.ChatId), ex.Message);
+        }
+    }
+
+    /// <summary>登记并启动一条消息的图片 OCR 任务；同一消息只做一次，结果缓存在任务上。</summary>
+    private Task<string?> ScheduleOcr(IncomingMessage message, EffectiveConfig cfg)
+    {
+        if (_ocr is null || !_ocr.IsAvailable || !cfg.ImageOcrEnabled || message.Images.Count == 0)
+        {
+            return Task.FromResult<string?>(null);
+        }
+
+        if (_ocrTasks.TryGetValue(message, out var existing))
+        {
+            return existing;
+        }
+
+        var task = Task.Run(() => RecognizeImagesAsync(message, cfg));
+        _ocrTasks.Add(message, task);
+        return task;
+    }
+
+    /// <summary>
+    /// 下载图片→OCR→规范化/截断，最多处理 image_ocr_max_images 张；整条消息共用一个超时。
+    /// 任何一张图失败就跳过这张；全部失败/超时则 OcrText 保持 null（当成没有图片）。
+    /// 日志只记数量与长度，不记 OCR 原文或附件地址。
+    /// </summary>
+    private async Task<string?> RecognizeImagesAsync(IncomingMessage message, EffectiveConfig cfg)
+    {
+        var engine = _ocr;
+        if (engine is null || _adapter is not IInboundImageSource source)
+        {
+            return null;
+        }
+
+        var limit = Math.Max(1, cfg.ImageOcrMaxImages);
+        var took = message.Images.Take(limit).ToArray();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1, cfg.ImageOcrTimeoutMs)));
+        var texts = new List<string>();
+        var skipped = 0;
+        var truncated = false;
+        try
+        {
+            foreach (var image in took)
+            {
+                cts.Token.ThrowIfCancellationRequested();
+
+                byte[]? bytes;
+                try
+                {
+                    bytes = await source.LoadImageAsync(image, cts.Token).WaitAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    skipped++;
+                    _log.LogDebug("[{Chat}] 入站图片下载失败：{Error}", Mask(message.ChatId), ex.Message);
+                    continue;
+                }
+
+                if (bytes is null || bytes.Length == 0)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var read = await engine.ReadTextAsync(bytes, cts.Token).WaitAsync(cts.Token).ConfigureAwait(false);
+                if (!read.Ok)
+                {
+                    skipped++;
+                    _log.LogDebug("[{Chat}] 入站图片 OCR 失败：{Error}", Mask(message.ChatId), read.Error);
+                    continue;
+                }
+
+                var normalized = ImageTextProcessor.NormalizeAndTruncate(read.Text, cfg.ImageOcrMaxChars);
+                if (normalized.IsEmpty)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                if (MatchBlockedKeyword(cfg.BlockedKeywords, normalized.Text, out _))
+                {
+                    skipped++;
+                    _log.LogInformation("[{Chat}] 图片 OCR 文字命中屏蔽词，按没有图片处理", Mask(message.ChatId));
+                    continue;
+                }
+
+                texts.Add(normalized.Text);
+                truncated |= normalized.Truncated;
+            }
+
+            var combined = string.Join("\n", texts);
+            message.OcrText = combined.Length == 0 ? null : combined;
+            _log.LogInformation("[{Chat}] 图片 OCR 完成：识别 {Ok}/{Total} 张，文字 {Chars} 字{Trunc}，跳过/失败 {Skipped} 张",
+                Mask(message.ChatId), texts.Count, took.Length, combined.Length,
+                truncated ? "（已截断）" : string.Empty, skipped);
+            return combined.Length == 0 ? null : combined;
+        }
+        catch (OperationCanceledException)
+        {
+            message.OcrText = null;
+            _log.LogInformation("[{Chat}] 图片 OCR 超时/取消，按没有图片处理", Mask(message.ChatId));
+            return null;
+        }
+        catch (Exception ex)
+        {
+            message.OcrText = null;
+            _log.LogWarning("[{Chat}] 图片 OCR 失败，按没有图片处理：{Error}", Mask(message.ChatId), ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 组装提示词前给还没完成的 OCR 一个很短的宽限窗口。防抖本身已覆盖大部分识别耗时；
+    /// 不能为了慢 OCR 长时间占住全局调度循环。晚到的结果不影响已经冻结的历史。
+    /// </summary>
+    private async Task WaitForOcrAsync(IEnumerable<IncomingMessage> messages, EffectiveConfig cfg)
+    {
+        if (_ocr is null || !cfg.ImageOcrEnabled)
+        {
+            return;
+        }
+
+        var tasks = new List<Task<string?>>();
+        foreach (var message in messages)
+        {
+            if (_ocrTasks.TryGetValue(message, out var task) && !task.IsCompleted)
+            {
+                tasks.Add(task);
+            }
+        }
+
+        if (tasks.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var grace = Math.Clamp(cfg.ImageOcrTimeoutMs, 50, 300);
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromMilliseconds(grace), _cts.Token).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // 没等在时限内完成：这一轮按仅文字处理。
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    /// <summary>入站文本通过闸门后的公共落库/入缓冲路径（OCR 纯图消息会晚一点走到这里）。</summary>
+    private Task IngestAsync(IncomingMessage message)
+    {
+        var cfg = _config.ForChat(message.ChatId);
         var state = _chats.GetOrAdd(message.ChatId, id => new ChatState(id));
 
         // 接收模式只看平台事件：GROUP_MESSAGE_CREATE = 群主开了全量，GROUP_AT_MESSAGE_CREATE = 仅 @。
@@ -192,7 +438,7 @@ public sealed class ChatRuntime : IAsyncDisposable
 
         lock (state.Sync)
         {
-            state.Recent.Add(message);
+            InsertByTimestamp(state.Recent, message);
             if (state.Recent.Count > 60)
             {
                 state.Recent.RemoveRange(0, state.Recent.Count - 60);
@@ -207,11 +453,11 @@ public sealed class ChatRuntime : IAsyncDisposable
             }
 
             state.Labels[message.OpenId] = label;
-            state.Pending.Add(message);
+            InsertByTimestamp(state.Pending, message);
 
             // 「自上次回复以来群里的发言」：触发时会被补进上下文。
             // 必须带时间窗——否则整晚没被触发时，几小时前的旧话题会被当成"最近群聊"灌进新会话。
-            state.Unseen.Add(message);
+            InsertByTimestamp(state.Unseen, message);
             var unseenCutoff = _clock.UtcNow.AddMinutes(-cfg.BackfillWindowMin);
             state.Unseen.RemoveAll(m => m.Timestamp < unseenCutoff);
             if (state.Unseen.Count > UnseenCapacity)
@@ -219,12 +465,27 @@ public sealed class ChatRuntime : IAsyncDisposable
                 state.Unseen.RemoveRange(0, state.Unseen.Count - UnseenCapacity);
             }
 
-            state.FirstPendingAt ??= message.Timestamp;
-            state.LastMessageAt = message.Timestamp;
+            // 纯图的 OCR 结果晚到时，消息入缓冲的时间会晚于它的时间戳；排序插入还要把
+            // 首/末时间取极值，否则会把防抖窗口算短。
+            state.FirstPendingAt = state.FirstPendingAt is { } firstAt && firstAt <= message.Timestamp
+                ? firstAt : message.Timestamp;
+            state.LastMessageAt = state.LastMessageAt is { } lastAt && lastAt >= message.Timestamp
+                ? lastAt : message.Timestamp;
             state.ConsecutiveUnanswered = 0;
         }
 
         return Task.CompletedTask;
+    }
+
+    private static void InsertByTimestamp(List<IncomingMessage> list, IncomingMessage message)
+    {
+        var index = list.Count;
+        while (index > 0 && list[index - 1].Timestamp > message.Timestamp)
+        {
+            index--;
+        }
+
+        list.Insert(index, message);
     }
 
     /// <summary>`名字=XXX`：直接改档案并回一句，不调用模型、不进历史。没有档案时按 open_id 建档。</summary>
@@ -308,6 +569,45 @@ public sealed class ChatRuntime : IAsyncDisposable
         }
 
         await CheckRotationsAsync().ConfigureAwait(false);
+        CheckArchiveJob(now);
+    }
+
+    /// <summary>
+    /// 每日归档：按全局的 archive_job_time 执行，错过时刻则在之后的第一次 Tick 补跑。
+    /// 运行日期写入 schema_meta，保证同一天最多跑一次、重启也不会重复。
+    /// </summary>
+    private void CheckArchiveJob(DateTimeOffset now)
+    {
+        var local = now.ToLocalTime();
+        var cfg = _config.ForChat(string.Empty);
+        if (TimeOnly.FromTimeSpan(local.TimeOfDay) < cfg.ArchiveJobTime)
+        {
+            return;
+        }
+
+        var today = local.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        _archiveLastDay ??= _db.ScalarString("SELECT value FROM schema_meta WHERE key='event_archive_last_day'");
+        if (string.Equals(_archiveLastDay, today, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        try
+        {
+            var archived = _events.ArchiveStale(cfg.EventTtlDays);
+            var purged = _events.PurgeArchived(cfg.ArchivePurgeDays);
+            _db.Exec(
+                "INSERT OR REPLACE INTO schema_meta(key,value) VALUES('event_archive_last_day',@day)",
+                ("@day", today));
+            _archiveLastDay = today;
+            _log.LogInformation("每日归档完成（{Day}）：归档琐事 {Archived} 条，物理清理过期归档 {Purged} 条",
+                today, archived, purged);
+        }
+        catch (Exception ex)
+        {
+            // 不写运行日期，下一 Tick 继续尝试；失败不能拖垮整轮调度。
+            _log.LogError(ex, "每日归档失败，稍后重试");
+        }
     }
 
     /// <summary>到点了就主动接一次话（只在全量模式、会话已激活、且有新群聊时）。</summary>
@@ -533,6 +833,7 @@ public sealed class ChatRuntime : IAsyncDisposable
                 return;
             }
 
+            await WaitForOcrAsync(batch.Concat(background), cfg).ConfigureAwait(false);
             var triggerContext = BuildTriggerContext(state, cfg);
             var outcome = _trigger.EvaluateBatch(batch, triggerContext, cfg);
             if (!outcome.Triggered)
@@ -596,8 +897,8 @@ public sealed class ChatRuntime : IAsyncDisposable
             return;
         }
 
-        // 纯表情/空内容不值得占历史位。
-        if (batch.All(m => TriggerEngine.IsOnlyNoise(m.Content)))
+        // 纯表情/空内容（既没有可读文字也没有可读 OCR）不值得占历史位。
+        if (batch.All(m => !TriggerEngine.IsMeaningful(m, cfg.ImageOcrEnabled)))
         {
             return;
         }
@@ -646,30 +947,68 @@ public sealed class ChatRuntime : IAsyncDisposable
         // 冷启动加载"这一轮真正相关的人"：发言者 + 消息内容里点到名的人。
         // 不再把群成员画像全塞进前缀；没参与当前对话的档案不占 token、不干扰模型。
         var queryText = string.Join('\n', batch.Select(m => m.Content));
-        var persons = _identity.ListInvolved(state.ChatId, batch.Select(m => m.OpenId), queryText)
+        var localPersons = _identity.ListInvolved(state.ChatId, batch.Select(m => m.OpenId), queryText)
             .Where(HasProfile)
             .ToArray();
+        var persons = _memoryView?.MergeForRuntime(localPersons) ?? localPersons;
         var personIds = persons.Select(p => p.PersonId).ToArray();
 
-        var retrieved = _retrieval.Retrieve(state.ChatId, queryText, personIds, cfg);
+        var retrieved = _memoryView is not null
+            ? _memoryView.Retrieve(state.ChatId, queryText, persons, cfg)
+            : _retrieval.Retrieve(state.ChatId, queryText, personIds, cfg);
 
+        var persona = _config.Raw.Persona;
+        var mindSettings = _config.Raw.Mind;
+        var mindContext = MindPrompt.FromSnapshot(_mind.Snapshot(_clock.UtcNow), mindSettings);
         var prefix = _assembler.BuildPrefix(
             state.ChatId,
             cfg,
-            _config.Raw.Persona,
+            persona,
             state.Kind,
             persons,
             retrieved.Select(r => r.Event).ToArray(),
-            state.LastSummary);
+            state.LastSummary,
+            mindContext);
 
         session.FreezePrefix(prefix.Text, prefix.Hash, prefix.Tokens);
+        // 总结请求只能用当前库自己的资料作为参考，避免把合并进来的另一库事实重新总结写回。
+        var localEventIds = localPersons.Select(p => p.PersonId).ToArray();
+        var localRetrieved = _retrieval.Retrieve(state.ChatId, queryText, localEventIds, cfg);
+        var localPrefix = _assembler.BuildPrefix(
+            state.ChatId,
+            cfg,
+            persona,
+            state.Kind,
+            localPersons,
+            localRetrieved.Select(r => r.Event).ToArray(),
+            state.LastSummary,
+            mindContext,
+            includeTools: false);
+        var localBasePrefix = _assembler.BuildPrefix(
+            state.ChatId,
+            cfg,
+            persona,
+            state.Kind,
+            localPersons,
+            localRetrieved.Select(r => r.Event).ToArray(),
+            state.LastSummary,
+            mind: null,
+            includeStance: false,
+            includeTools: false);
+        session.SetSummaryPrefix(localPrefix.Text, localBasePrefix.Text);
         session.Activate();
         _sessions.SavePrefix(session);
-        _events.TouchInjected(retrieved.Select(r => r.Event.EventId).ToArray());
+        _events.TouchInjected(retrieved.Select(r => r.Event.EventId).Where(id => !UnifiedMemoryView.IsVirtualEvent(id)).ToArray());
 
         state.Session = session;
         state.Seq = 0;
         state.Fingerprint = Fingerprint(cfg);
+        state.SessionStanceText = PromptAssembler.RenderStance(persona) ?? string.Empty;
+        state.SessionMindSettings = new MindSettings
+        {
+            MoodEnabled = mindSettings.MoodEnabled,
+            SelfMemoryEnabled = mindSettings.SelfMemoryEnabled,
+        };
         state.NextCadenceAt = cfg.ActiveTickSec > 0 ? _clock.UtcNow.AddSeconds(cfg.ActiveTickSec) : null;
 
         // 记下这个前缀里到底放了哪些人和事，后面才知道"谁还没给过"。
@@ -682,7 +1021,7 @@ public sealed class ChatRuntime : IAsyncDisposable
         // 清掉会让"首条消息"在动态尾部显示成 群友??。标签只在收到新消息时按需刷新。
 
         _log.LogInformation("[{Chat}] 开新会话 {Session}｜前缀 {Tokens} token｜注入事件 {Events} 条｜人物 {Persons} 人{Trimmed}｜冷启动",
-            Mask(state.ChatId), session.SessionId, prefix.Tokens, retrieved.Count, persons.Length,
+            Mask(state.ChatId), session.SessionId, prefix.Tokens, retrieved.Count, persons.Count,
             prefix.PersonsTrimmed > 0 ? $"（按预算裁掉 {prefix.PersonsTrimmed} 人）" : string.Empty);
 
         return session;
@@ -694,6 +1033,7 @@ public sealed class ChatRuntime : IAsyncDisposable
         IReadOnlyList<IncomingMessage> background, EffectiveConfig cfg)
     {
         var now = _clock.UtcNow;
+        await WaitForOcrAsync(batch.Concat(background), cfg).ConfigureAwait(false);
 
         // 前缀守护（文档 8.2）：冻结副本一旦被改动，后面每一轮都在为"永不命中"付全价。
         if (cfg.PrefixDriftAlert)
@@ -744,7 +1084,266 @@ public sealed class ChatRuntime : IAsyncDisposable
             return;
         }
 
-        var plan = Delivery.Plan(result.Text!, cfg);
+        var totalUsage = result.Usage;
+        var totalLatencyMs = result.LatencyMs;
+        var finalText = result.Text!;
+        var mainTailText = tail.Text;
+        _estimator.Observe(_estimator.EstimateMessages(messages.Select(m => m.Content)), result.Usage.PromptTokens);
+
+        var traceStatus = string.Empty;
+        var traceCommand = string.Empty;
+        var traceQuery = string.Empty;
+        string? traceErrorCode = null;
+        string? traceErrorMessage = null;
+        var traceResultCount = 0;
+        int? traceLatencyMs = null;
+        IReadOnlyList<WebSearchItem> traceResults = Array.Empty<WebSearchItem>();
+        var traceResultBlock = string.Empty;
+        var traceSummaryPrompt = string.Empty;
+        var traceSummaryText = string.Empty;
+        var traceInjectedBlock = string.Empty;
+        var summaryModel = cfg.SummaryModel.Length > 0 ? cfg.SummaryModel : cfg.Model;
+        var maxSearches = Math.Max(1, cfg.WebSearchMaxCallsPerTurn);
+        var maxSessionSearches = Math.Max(1, cfg.WebSearchMaxCallsPerSession);
+        var initialDecisionStage = ToUsageStage(result, cfg.Model);
+
+        void SaveTrace(int attempt, ToolUsageStage decisionStage, ToolUsageStage? summaryStage,
+            ToolUsageStage? finalStage, int injectedTokens, string reply)
+        {
+            if (!cfg.WebSearchEnabled)
+            {
+                return;
+            }
+
+            try
+            {
+                var usage = BuildTraceUsage(decisionStage, summaryStage, finalStage, injectedTokens, cfg, summaryModel);
+                _toolTraces.Record(new ToolTraceEntry(
+                    session.SessionId, state.ChatId, seq, attempt, "web_search", traceStatus, traceCommand, traceQuery,
+                    traceErrorCode, traceErrorMessage, traceResultCount, traceLatencyMs, traceResults,
+                    traceResultBlock, traceSummaryPrompt, traceSummaryText, traceInjectedBlock,
+                    JsonUtil.ToJson(usage), reply, TimeUtil.Unix(now)));
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "[{Chat}] 记录工具调用记录失败", Mask(state.ChatId));
+            }
+        }
+
+        if (cfg.WebSearchEnabled)
+        {
+            var parsed = ToolProtocol.ParseAssistant(finalText);
+            if (parsed.Kind == ToolMessageKind.Invalid)
+            {
+                _log.LogWarning("[{Chat}] 工具调用格式无效：{Error}｜原文：{Preview}",
+                    Mask(state.ChatId), parsed.Error, Trim(finalText, 80));
+                traceStatus = "invalid";
+                traceCommand = finalText;
+                traceErrorCode = ErrorCodes.ToolProtocol;
+                traceErrorMessage = parsed.Error;
+                SaveTrace(1, initialDecisionStage, null, null, 0, string.Empty);
+                MarkToolFailure(requestId, totalLatencyMs, ErrorCodes.ToolProtocol);
+                return;
+            }
+
+            else if (parsed.Kind == ToolMessageKind.Search)
+            {
+                var currentText = finalText;
+                var currentParsed = parsed;
+                var currentDecisionStage = initialDecisionStage;
+                var attempted = 0;
+
+                while (currentParsed.Kind == ToolMessageKind.Search)
+                {
+                    attempted++;
+                    var query = currentParsed.Query!;
+                    var searchQuery = ToolProtocol.ReplaceRecencyWordsWithDate(query, now, cfg.WebSearchDateWords);
+
+                    var usedInSession = _toolTraces.CountSearchCalls(session.SessionId);
+                    if (usedInSession >= maxSessionSearches)
+                    {
+                        traceStatus = "limit_exceeded";
+                        traceCommand = currentText;
+                        traceQuery = searchQuery;
+                        traceErrorCode = ErrorCodes.SearchLimit;
+                        traceErrorMessage = $"本次会话联网搜索次数已达上限 {maxSessionSearches} 次，未执行搜索";
+                        traceResultCount = 0;
+                        traceLatencyMs = null;
+                        traceResults = Array.Empty<WebSearchItem>();
+                        traceResultBlock = string.Empty;
+                        traceSummaryPrompt = string.Empty;
+                        traceSummaryText = string.Empty;
+                        traceInjectedBlock = string.Empty;
+                        SaveTrace(attempted, currentDecisionStage, null, null, 0, string.Empty);
+                        _log.LogWarning("[{Chat}] {Message}", Mask(state.ChatId), traceErrorMessage);
+                        MarkToolFailure(requestId, totalLatencyMs, ErrorCodes.SearchLimit);
+                        return;
+                    }
+
+                    _log.LogInformation("[{Chat}] 工具调用：联网搜索（第 {Attempt}/{Max} 次）｜{Query}",
+                        Mask(state.ChatId), attempted, maxSearches, searchQuery);
+                    if (!string.Equals(query, searchQuery, StringComparison.Ordinal))
+                    {
+                        _log.LogInformation("[{Chat}] 查询词中的日期替换词已替换为日期：{Original} → {Replaced}",
+                            Mask(state.ChatId), query, searchQuery);
+                    }
+
+                    var search = await RunWebSearchAsync(searchQuery, cfg.WebSearchMaxResults).ConfigureAwait(false);
+                    _log.LogInformation("[{Chat}] 联网搜索{Status}｜{Count} 条｜{Latency} ms｜{Error}",
+                        Mask(state.ChatId), search.Ok ? "成功" : "失败", search.Items.Count, search.LatencyMs,
+                        search.Ok ? null : $"{search.ErrorCode}: {search.ErrorMessage}");
+
+                    traceStatus = !search.Ok ? "failed" : search.Items.Count == 0 ? "empty" : "success";
+                    traceCommand = currentText;
+                    traceQuery = searchQuery;
+                    traceErrorCode = search.ErrorCode;
+                    traceErrorMessage = search.ErrorMessage;
+                    traceResults = search.Items.Take(cfg.WebSearchMaxResults).ToArray();
+                    traceResultCount = traceResults.Count;
+                    traceLatencyMs = search.LatencyMs;
+                    traceResultBlock = string.Empty;
+                    traceSummaryPrompt = string.Empty;
+                    traceSummaryText = string.Empty;
+                    traceInjectedBlock = string.Empty;
+                    ToolUsageStage? summaryStage = null;
+
+                    if (traceStatus == "success")
+                    {
+                        traceSummaryPrompt = ToolProtocol.SummarySystemPrompt;
+                        traceResultBlock = ToolProtocol.BuildSummaryUserMessage(
+                            searchQuery, traceResults, cfg.WebSearchSummaryMaxChars);
+                        var summaryMessages = new List<PromptMessage>(2)
+                        {
+                            new("system", traceSummaryPrompt),
+                            new("user", traceResultBlock),
+                        };
+                        var summaryMaxTokens = Math.Clamp(cfg.WebSearchSummaryMaxChars * 2 + 32, 64, 1024);
+                        var summaryResult = await model.CompleteAsync(
+                            new ChatCompletionRequest(summaryModel, summaryMessages, 0.2, summaryMaxTokens, "disabled"),
+                            _cts.Token).ConfigureAwait(false);
+                        totalLatencyMs += summaryResult.LatencyMs;
+                        totalUsage = AddUsage(totalUsage, summaryResult.Usage);
+                        _estimator.Observe(_estimator.EstimateMessages(summaryMessages.Select(m => m.Content)),
+                            summaryResult.Usage.PromptTokens);
+                        summaryStage = ToUsageStage(summaryResult, summaryModel);
+
+                        if (!summaryResult.Ok)
+                        {
+                            traceStatus = "summary_failed";
+                            traceErrorCode = summaryResult.ErrorCode;
+                            traceErrorMessage = summaryResult.ErrorMessage;
+                            _log.LogWarning("[{Chat}] 联网搜索总结失败 {Code}：{Message}",
+                                Mask(state.ChatId), summaryResult.ErrorCode, summaryResult.ErrorMessage);
+                        }
+                        else
+                        {
+                            var summary = ToolProtocol.TruncateSummary(summaryResult.Text, cfg.WebSearchSummaryMaxChars);
+                            if (summary.Length == 0)
+                            {
+                                traceStatus = "summary_failed";
+                                traceErrorCode = ErrorCodes.Empty;
+                                traceErrorMessage = "总结子对话返回空摘要";
+                            }
+                            else
+                            {
+                                traceSummaryText = summary;
+                            }
+                        }
+
+                        _log.LogInformation("[{Chat}] 联网搜索总结{Status}｜{Chars} 字｜{Latency} ms",
+                            Mask(state.ChatId), traceStatus == "success" ? "成功" : "失败",
+                            traceSummaryText.Length, summaryResult.LatencyMs);
+                    }
+
+                    traceInjectedBlock = ToolProtocol.BuildSearchBlock(
+                        traceStatus == "success" ? traceSummaryText : null);
+                    var injectedTokens = _estimator.EstimateMessages(new[] { traceInjectedBlock });
+
+                    // 把摘要块持续追加到主对话本轮动态尾部，再让主模型判断是回答还是继续搜索。
+                    mainTailText = mainTailText.TrimEnd() + "\n" + traceInjectedBlock;
+                    _db.Exec("UPDATE request_log SET tail_tokens=@t WHERE request_id=@id",
+                        ("@t", _estimator.EstimateMessages(new[] { mainTailText })), ("@id", requestId));
+                    messages[^1] = new PromptMessage("user", mainTailText);
+
+                    var followUp = await model.CompleteAsync(
+                        new ChatCompletionRequest(cfg.Model, messages, cfg.Temperature,
+                            _config.Raw.Llm.MaxOutputTokens, cfg.Thinking),
+                        _cts.Token).ConfigureAwait(false);
+                    totalLatencyMs += followUp.LatencyMs;
+                    totalUsage = AddUsage(totalUsage, followUp.Usage);
+                    _estimator.Observe(_estimator.EstimateMessages(messages.Select(m => m.Content)),
+                        followUp.Usage.PromptTokens);
+                    var followUpStage = ToUsageStage(followUp, cfg.Model);
+                    ToolProtocolParse? followParsed = null;
+                    var continueSearching = false;
+                    var stopWithLimit = false;
+                    var reply = string.Empty;
+                    ToolUsageStage? finalStageForRow = null;
+
+                    if (!followUp.Ok)
+                    {
+                        _log.LogWarning("[{Chat}] 注入【联网搜索】后的主对话调用失败 {Code}：{Message}",
+                            Mask(state.ChatId), followUp.ErrorCode, followUp.ErrorMessage);
+                        traceErrorCode = followUp.ErrorCode ?? ErrorCodes.Network;
+                        traceErrorMessage = followUp.ErrorMessage;
+                        finalStageForRow = followUpStage;
+                    }
+                    else
+                    {
+                        followParsed = ToolProtocol.ParseAssistant(followUp.Text!);
+                        if (followParsed.Kind == ToolMessageKind.None)
+                        {
+                            finalText = followUp.Text!;
+                            reply = finalText;
+                            finalStageForRow = followUpStage;
+                        }
+                        else if (followParsed.Kind == ToolMessageKind.Search && attempted < maxSearches)
+                        {
+                            // 这次主模型调用同时是下一次搜索的判定依据，下一行记录里记为 decision，避免重复计 Token。
+                            continueSearching = true;
+                        }
+                        else
+                        {
+                            finalStageForRow = followUpStage;
+                            stopWithLimit = true;
+                            traceErrorCode = followParsed.Kind == ToolMessageKind.Search
+                                ? ErrorCodes.SearchLimit
+                                : ErrorCodes.ToolProtocol;
+                            traceErrorMessage = followParsed.Kind == ToolMessageKind.Search
+                                ? $"已达本轮联网搜索上限 {maxSearches} 次，模型仍请求搜索"
+                                : "注入【联网搜索】后模型输出不合法的工具调用格式";
+                            _log.LogError("[{Chat}] {Message}，已丢弃本轮回复", Mask(state.ChatId), traceErrorMessage);
+                        }
+                    }
+
+                    SaveTrace(attempted, currentDecisionStage, summaryStage, finalStageForRow, injectedTokens, reply);
+
+                    if (continueSearching)
+                    {
+                        currentText = followUp.Text!;
+                        currentParsed = followParsed!;
+                        currentDecisionStage = followUpStage;
+                        continue;
+                    }
+
+                    if (!followUp.Ok)
+                    {
+                        MarkToolFailure(requestId, totalLatencyMs, followUp.ErrorCode ?? ErrorCodes.Network);
+                        return;
+                    }
+
+                    if (stopWithLimit)
+                    {
+                        MarkToolFailure(requestId, totalLatencyMs, traceErrorCode ?? ErrorCodes.ToolProtocol);
+                        return;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        var plan = Delivery.Plan(finalText, cfg);
         if (plan.Bubbles.Count == 0)
         {
             _log.LogWarning("[{Chat}] 空回复，静默", Mask(state.ChatId));
@@ -754,7 +1353,7 @@ public sealed class ChatRuntime : IAsyncDisposable
         }
 
         // 成功后一次性追加，保证历史区只追加（文档 1.3 铁律 2）。
-        AppendTurn(state, session, new SessionTurn("user", tail.Text, TurnKind.DynamicTail));
+        AppendTurn(state, session, new SessionTurn("user", mainTailText, TurnKind.DynamicTail));
         AppendTurn(state, session, new SessionTurn("assistant", string.Join('\n', plan.Bubbles)));
 
         // 这批（含补给它的背景）已经进了历史，从"未读"里摘掉；调用失败的批次则保留，下次继续补。
@@ -782,9 +1381,8 @@ public sealed class ChatRuntime : IAsyncDisposable
             state.TailEventIds.Add(item.EventId);
         }
 
-        session.RecordUsage(result.Usage.PromptTokens, result.Usage.CacheHitTokens, result.Usage.CompletionTokens);
+        session.RecordUsage(totalUsage.PromptTokens, totalUsage.CacheHitTokens, totalUsage.CompletionTokens);
         session.Touch(now);
-        _estimator.Observe(_estimator.EstimateMessages(messages.Select(m => m.Content)), result.Usage.PromptTokens);
         _sessions.SaveProgress(session);
 
         var mentionOpenId = ResolveMention(state, plan.MentionLabel);
@@ -802,11 +1400,11 @@ public sealed class ChatRuntime : IAsyncDisposable
         var delivered = await DeliverAsync(state, plan, mentionOpenId, idemKey, replyTo, cfg).ConfigureAwait(false);
 
         _requestLog.MarkConfirmed(requestId,
-            result.Usage.CompletionTokens,
-            result.Usage.PromptTokens,
-            result.Usage.CacheHitTokens,
-            result.Usage.CacheMissTokens,
-            result.LatencyMs);
+            totalUsage.CompletionTokens,
+            totalUsage.PromptTokens,
+            totalUsage.CacheHitTokens,
+            totalUsage.CacheMissTokens,
+            totalLatencyMs);
 
         // 表情包只在正文真的发出去之后补一张；它不追加回合、不写 message 表，
         // 所以模型下一轮完全不知道发过图（需求：表情包不纳入原有对话）。
@@ -839,6 +1437,67 @@ public sealed class ChatRuntime : IAsyncDisposable
         }
     }
 
+    private async Task<WebSearchResponse> RunWebSearchAsync(string query, int count)
+    {
+        if (_webSearch is null)
+        {
+            return WebSearchResponse.Fail("E_SEARCH_CONFIG", "未配置搜索客户端");
+        }
+
+        try
+        {
+            var client = _webSearch.Get(_config.Raw.Llm);
+            return await client.SearchAsync(query, count, _cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!_cts.Token.IsCancellationRequested)
+        {
+            return WebSearchResponse.Fail("E_SEARCH_TIMEOUT", "搜索超时");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return WebSearchResponse.Fail("E_SEARCH_EXCEPTION", ex.Message);
+        }
+    }
+
+    private void MarkToolFailure(string requestId, int latencyMs, string errorCode)
+    {
+        _db.Exec("UPDATE request_log SET error_code=@e, latency_ms=@l WHERE request_id=@id",
+            ("@e", errorCode), ("@l", latencyMs), ("@id", requestId));
+    }
+
+    private static LlmUsage AddUsage(LlmUsage first, LlmUsage second) => new(
+        first.PromptTokens + second.PromptTokens,
+        first.CacheHitTokens + second.CacheHitTokens,
+        first.CacheMissTokens + second.CacheMissTokens,
+        first.CompletionTokens + second.CompletionTokens);
+
+    private static ToolUsageStage ToUsageStage(LlmResult result, string? model = null) => new(
+        result.Usage.PromptTokens,
+        result.Usage.CacheHitTokens,
+        result.Usage.CacheMissTokens,
+        result.Usage.CompletionTokens,
+        result.LatencyMs,
+        model);
+
+    private static ToolTraceUsage BuildTraceUsage(
+        ToolUsageStage decision,
+        ToolUsageStage? summary,
+        ToolUsageStage? final,
+        int injectedTokens,
+        EffectiveConfig cfg,
+        string summaryModel) => new(
+        decision,
+        summary,
+        final,
+        injectedTokens,
+        cfg.WebSearchMaxResults,
+        cfg.WebSearchSummaryMaxChars,
+        summaryModel);
+
     /// <summary>
     /// 会话中途的按需补充：这轮发言者 / 这轮聊到的事，如果前缀里没有，就挑几条补进尾部。
     /// <para>只补一次：补过的记进 <c>TailPersonIds</c> / <c>TailEventIds</c>，后面靠历史自己携带。</para>
@@ -856,7 +1515,8 @@ public sealed class ChatRuntime : IAsyncDisposable
         var events = new List<EventRow>();
 
         var query = string.Join('\n', batch.Select(m => m.Content));
-        var involved = _identity.ListInvolved(state.ChatId, batch.Select(m => m.OpenId), query).ToArray();
+        var localInvolved = _identity.ListInvolved(state.ChatId, batch.Select(m => m.OpenId), query).ToArray();
+        var involved = _memoryView?.MergeForRuntime(localInvolved) ?? localInvolved;
         var involvedIds = involved.Select(p => p.PersonId).ToArray();
 
         foreach (var person in involved.Where(HasProfile))
@@ -876,7 +1536,10 @@ public sealed class ChatRuntime : IAsyncDisposable
 
         if (persons.Count + events.Count < limit)
         {
-            foreach (var hit in _retrieval.Retrieve(state.ChatId, query, involvedIds, cfg)
+            var retrievedSupplement = _memoryView is not null
+                ? _memoryView.Retrieve(state.ChatId, query, involved, cfg)
+                : _retrieval.Retrieve(state.ChatId, query, involvedIds, cfg);
+            foreach (var hit in retrievedSupplement
                          .OrderByDescending(h => h.Score))
             {
                 if (persons.Count + events.Count >= limit)
@@ -906,8 +1569,8 @@ public sealed class ChatRuntime : IAsyncDisposable
         IReadOnlyList<IncomingMessage> background, IReadOnlyList<PersonRow> extraPersons,
         IReadOnlyList<EventRow> extraEvents, EffectiveConfig cfg, bool firstTurn)
     {
-        var tailMessages = batch.Select(m => new TailMessage(LabelOfLocked(state, m), m.Content)).ToArray();
-        var backgroundMessages = background.Select(m => new TailMessage(LabelOfLocked(state, m), m.Content)).ToArray();
+        var tailMessages = batch.Select(m => new TailMessage(LabelOfLocked(state, m), FormatContent(m, cfg))).ToArray();
+        var backgroundMessages = background.Select(m => new TailMessage(LabelOfLocked(state, m), FormatContent(m, cfg))).ToArray();
 
         return _assembler.BuildTail(new PromptTailContext(
             state.ChatId,
@@ -920,6 +1583,25 @@ public sealed class ChatRuntime : IAsyncDisposable
             extraPersons,
             extraEvents,
             FirstTurn: firstTurn));
+    }
+
+    /// <summary>
+    /// 让模型看到的单条消息内容：人打的文字 + OCR 块（如果已识别出可读文字）。
+    /// OCR 块明确标注“可能有误”，只进动态尾部/历史，绝不进冻结前缀；
+    /// OCR 文字不参与关键词/疑问句等触发启发式（TriggerEngine 只看 Content）。
+    /// </summary>
+    private static string FormatContent(IncomingMessage message, EffectiveConfig cfg)
+    {
+        var ocr = cfg.ImageOcrEnabled ? message.OcrText : null;
+        if (string.IsNullOrWhiteSpace(ocr))
+        {
+            return message.Content;
+        }
+
+        var typed = TriggerEngine.IsOnlyNoise(message.Content) ? string.Empty : message.Content;
+        return typed.Length == 0
+            ? ImageTextProcessor.PromptLabel + "\n" + ocr
+            : typed + "\n" + ImageTextProcessor.PromptLabel + "\n" + ocr;
     }
 
     private async Task<bool> DeliverAsync(ChatState state, ReplyPlan plan, string? mentionOpenId, string idemKey,
@@ -956,10 +1638,18 @@ public sealed class ChatRuntime : IAsyncDisposable
                 }
             }
 
+            // 只改实际发出去的文本：真的被切成多条时，去掉气泡末尾的句号/分号。
+            // plan.Bubbles 不动，所以会话历史、下一轮模型上下文、表情包匹配仍用带标点的原文。
+            var text = plan.Bubbles[i];
+            if (plan.Bubbles.Count > 1)
+            {
+                text = Delivery.StripBubbleTail(text);
+            }
+
             var message = new OutgoingMessage(
                 state.ChatId,
                 state.Kind,
-                plan.Bubbles[i],
+                text,
                 i == 0 ? mentionOpenId : null,
                 replyToMessageId,
                 $"{idemKey}:{i}");
@@ -1112,6 +1802,22 @@ public sealed class ChatRuntime : IAsyncDisposable
         return flat.Length <= limit ? flat : flat[..limit] + "…";
     }
 
+    /// <summary>命中任一屏蔽词即返回 true（子串匹配，英文不区分大小写）。</summary>
+    private static bool MatchBlockedKeyword(IReadOnlyList<string> blocked, string content, out string hit)
+    {
+        foreach (var word in blocked)
+        {
+            if (content.Contains(word, StringComparison.OrdinalIgnoreCase))
+            {
+                hit = word;
+                return true;
+            }
+        }
+
+        hit = string.Empty;
+        return false;
+    }
+
     // ------------------------------------------------------------------ 轮换
 
     private async Task CheckRotationsAsync()
@@ -1192,15 +1898,28 @@ public sealed class ChatRuntime : IAsyncDisposable
     private async Task SummarizeAsync(ChatState state, Session session, EffectiveConfig cfg)
     {
         var model = cfg.SummaryModel.Length > 0 ? cfg.SummaryModel : cfg.Model;
+        // 总结只读取“此刻启用”的全局状态；关闭的模块不进系统前缀，也不进总结指令。
+        var observedAt = _clock.UtcNow;
+        var requestedMind = _config.Raw.Mind;
+        var mindSnapshot = _mind.Snapshot(observedAt);
+        var instruction = SummaryParser.BuildInstruction(
+            requestedMind.MoodEnabled, requestedMind.SelfMemoryEnabled, mindSnapshot,
+            requestedMind.EffectiveSelfMemoryLimit);
         var messages = new List<PromptMessage>(session.Turns.Count + 2)
         {
-            new("system", session.PrefixText ?? string.Empty),
+            new("system", BuildSummarySystem(state, session, _config.Raw.Persona, mindSnapshot)),
         };
-        messages.AddRange(session.Turns.Select(t => new PromptMessage(t.Role, t.Content)));
-        messages.Add(new PromptMessage("user", SummaryParser.Template));
+        messages.AddRange(session.Turns.Select(t =>
+            new PromptMessage(t.Role, ToolProtocol.StripInjectedBlock(t.Content))));
+        messages.Add(new PromptMessage("user", instruction));
 
         var requestId = Guid.NewGuid().ToString("N")[..16];
         var maxTokens = Math.Max(256, _config.Raw.Llm.MaxOutputTokens);
+        if (requestedMind.SelfMemoryEnabled)
+        {
+            // 专属记忆上限允许到 800 字，总结输出预算必须留得出完整 SELF 行和其他记忆操作。
+            maxTokens = Math.Max(maxTokens, requestedMind.EffectiveSelfMemoryLimit + 256);
+        }
 
         // 先把"要发给模型的总结请求"落库：配置页点开会话时，看到的就是这份原文。
         _summaryRecords.Begin(session.SessionId, state.ChatId, requestId, model,
@@ -1226,15 +1945,31 @@ public sealed class ChatRuntime : IAsyncDisposable
 
         var parsed = SummaryParser.Parse(result.Text);
         var attempts = 0;
-        while (!parsed.HasOps && !parsed.IsNone && attempts < cfg.RetryOnParseFail)
+        while (true)
         {
+            var problems = SummaryParser.StateDecisionProblems(
+                parsed, requestedMind.MoodEnabled, requestedMind.SelfMemoryEnabled);
+            var usable = parsed.HasOps || parsed.IsNone;
+            var incompleteNone = parsed.IsNone && !parsed.HasOps && problems.Count > 0;
+            if (usable && !incompleteNone && problems.Count == 0)
+            {
+                break;
+            }
+
+            if (attempts >= cfg.RetryOnParseFail)
+            {
+                break;
+            }
+
             attempts++;
-            _log.LogWarning("[{Chat}] 总结格式违规，重试 {N}", Mask(state.ChatId), attempts);
+            _log.LogWarning("[{Chat}] 总结格式或必填状态不合格，重试 {N}：{Problems}",
+                Mask(state.ChatId), attempts, string.Join("；", problems));
 
             var retryMessages = new List<PromptMessage>(messages)
             {
                 new("assistant", result.Text ?? string.Empty),
-                new("user", "格式不合格：每行必须以 NEW_PERSON / UPDATE_PERSON / NEW_EVENT / NAME / PIN 开头并用 | 分隔；没有内容就只输出 NONE。"),
+                new("user", SummaryParser.BuildRetryHint(
+                    requestedMind.MoodEnabled, requestedMind.SelfMemoryEnabled, problems)),
             };
 
             result = await _models.Get(_config.Raw.Llm).CompleteAsync(
@@ -1249,30 +1984,56 @@ public sealed class ChatRuntime : IAsyncDisposable
             parsed = SummaryParser.Parse(result.Text);
         }
 
+        var finalProblems = SummaryParser.StateDecisionProblems(
+            parsed, requestedMind.MoodEnabled, requestedMind.SelfMemoryEnabled);
+        var finalUsable = parsed.HasOps || parsed.IsNone;
+        var finalParseOk = finalUsable && !(parsed.IsNone && !parsed.HasOps && finalProblems.Count > 0)
+                           && finalProblems.Count == 0;
         _db.Exec(
             "UPDATE request_log SET parse_ok=@ok, prompt_tokens=@p, cache_hit_tokens=@h, completion_tokens=@c, latency_ms=@lat WHERE request_id=@id",
-            ("@ok", parsed.HasOps || parsed.IsNone ? 1 : 0),
+            ("@ok", finalParseOk ? 1 : 0),
             ("@p", result.Usage.PromptTokens),
             ("@h", result.Usage.CacheHitTokens),
             ("@c", result.Usage.CompletionTokens),
             ("@lat", result.LatencyMs),
             ("@id", requestId));
 
-        if (!parsed.HasOps && !parsed.IsNone)
+        if (!finalUsable)
         {
             _log.LogError("[{Chat}] 总结解析失败，原文入 WAL（kind=summary_raw）", Mask(state.ChatId));
             _summaryRecords.Complete(session.SessionId, result.Text, attempts, parseOk: false, isNone: false,
                 applied: 0, skipped: 0, batchId: null, parsed.Warnings, Array.Empty<string>(), TimeUtil.NowUnix());
             _wal.Add(session.SessionId, WalStore.KindSummaryRaw,
-                System.Text.Json.JsonSerializer.Serialize(new { chatId = state.ChatId, raw = result.Text }));
+                System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    chatId = state.ChatId,
+                    raw = result.Text,
+                    moodEnabled = requestedMind.MoodEnabled,
+                    selfMemoryEnabled = requestedMind.SelfMemoryEnabled,
+                    baseSelfRevision = mindSnapshot.SelfRevision,
+                    observedAt = TimeUtil.Unix(observedAt),
+                }));
             return;
         }
 
-        if (parsed.IsNone)
+        if (parsed.IsNone && !parsed.HasOps)
         {
-            _log.LogInformation("[{Chat}] 本轮无新增记忆（NONE）", Mask(state.ChatId));
-            _summaryRecords.Complete(session.SessionId, result.Text, attempts, parseOk: true, isNone: true,
-                applied: 0, skipped: 0, batchId: null, parsed.Warnings, Array.Empty<string>(), TimeUtil.NowUnix());
+            if (finalProblems.Count == 0)
+            {
+                _log.LogInformation("[{Chat}] 本轮无新增记忆（NONE）", Mask(state.ChatId));
+                _summaryRecords.Complete(session.SessionId, result.Text, attempts, parseOk: true, isNone: true,
+                    applied: 0, skipped: 0, batchId: null, parsed.Warnings, Array.Empty<string>(), TimeUtil.NowUnix());
+            }
+            else
+            {
+                var stateWarnings = parsed.Warnings
+                    .Concat(finalProblems.Select(p => "总结缺少必填状态决定：" + p)).ToArray();
+                _log.LogWarning("[{Chat}] 总结未完成必填状态决定，未写入任何状态：{Problems}",
+                    Mask(state.ChatId), string.Join("；", finalProblems));
+                _summaryRecords.Complete(session.SessionId, result.Text, attempts, parseOk: false, isNone: true,
+                    applied: 0, skipped: finalProblems.Count, batchId: null, stateWarnings,
+                    Array.Empty<string>(), TimeUtil.NowUnix());
+            }
         }
         else
         {
@@ -1281,17 +2042,32 @@ public sealed class ChatRuntime : IAsyncDisposable
                 .ToDictionary(g => g.Key, g => g.First().Key, StringComparer.Ordinal);
 
             var applied = _summaryApplier.Apply(state.ChatId, session.SessionId, parsed, cfg, labelToOpenId);
+            var currentMind = _config.Raw.Mind;
+            var mindResult = ApplyMindOps(
+                parsed,
+                requestedMind.MoodEnabled && currentMind.MoodEnabled,
+                requestedMind.SelfMemoryEnabled && currentMind.SelfMemoryEnabled,
+                mindSnapshot.SelfRevision,
+                observedAt,
+                applied.BatchId);
+            var warnings = applied.Warnings.Concat(mindResult.Warnings)
+                .Concat(finalProblems.Select(p => "总结未完成必填状态决定：" + p)).ToArray();
+            var lines = applied.AppliedDescriptions
+                .Concat(mindResult.AppliedLines.Select(line => line.Length > 60 ? line[..60] + "…" : line))
+                .ToArray();
             _log.LogInformation("[{Chat}] 记忆入库 batch={Batch} 成功 {Applied} 跳过 {Skipped}",
-                Mask(state.ChatId), applied.BatchId, applied.Applied, applied.Skipped);
+                Mask(state.ChatId), applied.BatchId, applied.Applied + mindResult.Applied,
+                applied.Skipped + mindResult.Skipped);
 
-            foreach (var warning in applied.Warnings)
+            foreach (var warning in warnings)
             {
                 _log.LogWarning("[{Chat}] 入库告警：{Warning}", Mask(state.ChatId), warning);
             }
 
-            _summaryRecords.Complete(session.SessionId, result.Text, attempts, parseOk: true, isNone: false,
-                applied.Applied, applied.Skipped, applied.BatchId, applied.Warnings,
-                applied.AppliedDescriptions, TimeUtil.NowUnix());
+            _summaryRecords.Complete(session.SessionId, result.Text, attempts, parseOk: finalParseOk, isNone: false,
+                applied.Applied + mindResult.Applied,
+                applied.Skipped + mindResult.Skipped + finalProblems.Count,
+                applied.BatchId, warnings, lines, TimeUtil.NowUnix());
         }
 
         var rolling = BuildRollingSummary(session.Turns);
@@ -1300,6 +2076,133 @@ public sealed class ChatRuntime : IAsyncDisposable
             state.LastSummary = rolling;
             PersistChatState(state.ChatId, rolling, state.CooldownUntil);
         }
+    }
+
+    /// <summary>
+    /// 会话中途关闭模块或改立场后，总结不能继续沿用旧前缀里的那些块：
+    /// 用不含立场/动态状态的底稿按当前开关重装；配置没变时仍复用会话冻结前缀。
+    /// </summary>
+    private string BuildSummarySystem(ChatState state, Session session, PersonaSettings persona, MindSnapshot snapshot)
+    {
+        var full = session.SummaryPrefixText ?? session.PrefixText ?? string.Empty;
+        if (state.SessionMindSettings is null || state.SessionStanceText is null)
+        {
+            return full;
+        }
+
+        var settings = _config.Raw.Mind;
+        var stance = PromptAssembler.RenderStance(persona) ?? string.Empty;
+        var unchanged = state.SessionMindSettings.MoodEnabled == settings.MoodEnabled
+                        && state.SessionMindSettings.SelfMemoryEnabled == settings.SelfMemoryEnabled
+                        && string.Equals(state.SessionStanceText, stance, StringComparison.Ordinal);
+        if (unchanged || string.IsNullOrEmpty(session.SummaryBasePrefixText))
+        {
+            return full;
+        }
+
+        var builder = new StringBuilder(session.SummaryBasePrefixText.TrimEnd());
+        if (stance.Length > 0)
+        {
+            builder.AppendLine().AppendLine().AppendLine(stance);
+        }
+
+        PromptAssembler.AppendMind(builder, MindPrompt.FromSnapshot(snapshot, settings));
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// 把总结里的 MOOD / SELF 行落到全局状态。开关在“请求时”和“提交时”都要启用；
+    /// 任何一项被关闭时既不发送给模型，也不会在这里写入。
+    /// </summary>
+    private MindApplyResult ApplyMindOps(SummaryParseResult parsed, bool moodAllowed, bool selfAllowed,
+        long baseSelfRevision, DateTimeOffset observedAt, string batchId)
+    {
+        var warnings = new List<string>();
+        var lines = new List<string>();
+        var skipped = 0;
+
+        var moodOps = parsed.Ops.Where(op => op.Kind == SummaryOpKind.Mood).ToList();
+        var emptySelfOps = parsed.Ops
+            .Where(op => op.Kind == SummaryOpKind.SelfMemory && string.IsNullOrWhiteSpace(op.Fields[1]))
+            .ToList();
+        var selfOps = parsed.Ops
+            .Where(op => op.Kind == SummaryOpKind.SelfMemory && !string.IsNullOrWhiteSpace(op.Fields[1]))
+            .ToList();
+        var selfKeepOps = parsed.Ops.Where(op => op.Kind == SummaryOpKind.SelfKeep).ToList();
+        var selfDecisions = selfOps.Count + selfKeepOps.Count;
+        if (emptySelfOps.Count > 0)
+        {
+            skipped += emptySelfOps.Count;
+            warnings.Add("SELF 禁止输出空内容清空专属记忆；如需保持原样请输出 SELF_KEEP");
+        }
+
+        SummaryOp? moodOp = null;
+        if (moodOps.Count > 1)
+        {
+            skipped += moodOps.Count;
+            warnings.Add("MOOD 出现多行，无法判断采用哪一行，本次心情更新已跳过");
+        }
+        else if (moodOps.Count == 1)
+        {
+            if (moodAllowed)
+            {
+                moodOp = moodOps[0];
+            }
+            else
+            {
+                skipped++;
+                warnings.Add("心情已关闭，跳过本次 MOOD 更新");
+            }
+        }
+
+        SummaryOp? selfOp = null;
+        if (selfDecisions > 1)
+        {
+            skipped += selfDecisions;
+            warnings.Add("SELF_KEEP / SELF 出现多个决定，无法判断采用哪一个，本次专属记忆更新已跳过");
+        }
+        else if (selfDecisions == 1)
+        {
+            if (!selfAllowed)
+            {
+                skipped++;
+                warnings.Add("专属记忆已关闭，跳过本次 SELF 决定");
+            }
+            else if (selfOps.Count == 1)
+            {
+                selfOp = selfOps[0];
+            }
+            // SELF_KEEP 是合法的“明确保持原样”，不调用写入。
+        }
+
+        string? mood = null;
+        int? strength = null;
+        if (moodOp is not null)
+        {
+            mood = moodOp.Fields[1];
+            strength = int.Parse(moodOp.Fields[2], System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        var hasSelf = selfOp is not null;
+        var result = _mind.Apply(new MindOps(
+            moodOp is not null,
+            mood,
+            strength,
+            selfAllowed,
+            hasSelf,
+            hasSelf ? selfOp!.Fields[1] : null,
+            baseSelfRevision,
+            observedAt,
+            batchId,
+            _config.Raw.Mind.EffectiveSelfMemoryLimit));
+
+        warnings.AddRange(result.Warnings);
+        lines.AddRange(result.AppliedLines);
+        return new MindApplyResult(
+            result.Applied,
+            skipped + result.Skipped,
+            warnings,
+            lines);
     }
 
     private void CloseSession(ChatState state, Session session, RotationReason reason)
@@ -1348,8 +2251,9 @@ public sealed class ChatRuntime : IAsyncDisposable
         var lastUserMessages = string.Empty;
         if (!string.IsNullOrEmpty(lastUserTurn))
         {
-            var index = lastUserTurn.IndexOf("【消息】", StringComparison.Ordinal);
-            lastUserMessages = index >= 0 ? lastUserTurn[(index + 4)..].Trim() : lastUserTurn;
+            var withoutSearch = ToolProtocol.StripInjectedBlock(lastUserTurn);
+            var index = withoutSearch.IndexOf("【消息】", StringComparison.Ordinal);
+            lastUserMessages = index >= 0 ? withoutSearch[(index + 4)..].Trim() : withoutSearch;
         }
 
         var builder = new StringBuilder();
@@ -1448,9 +2352,32 @@ public sealed class ChatRuntime : IAsyncDisposable
 
         var cfg = _config.ForChat(chatId);
         var applied = _summaryApplier.Apply(chatId, item.SessionId, parsed, cfg, new Dictionary<string, string>());
-        _summaryRecords.MarkApplied(item.SessionId, applied.BatchId, applied.Applied, applied.Skipped,
-            applied.Warnings, applied.AppliedDescriptions, TimeUtil.NowUnix());
-        _log.LogInformation("WAL 重放总结：batch={Batch} 成功 {Applied}", applied.BatchId, applied.Applied);
+        var root = payload.RootElement;
+        var requestedMood = root.TryGetProperty("moodEnabled", out var moodFlag) && moodFlag.ValueKind == System.Text.Json.JsonValueKind.True;
+        var requestedSelf = root.TryGetProperty("selfMemoryEnabled", out var selfFlag) && selfFlag.ValueKind == System.Text.Json.JsonValueKind.True;
+        var baseRevision = root.TryGetProperty("baseSelfRevision", out var revisionElement) && revisionElement.TryGetInt64(out var revision)
+            ? revision
+            : 0;
+        var observedAt = root.TryGetProperty("observedAt", out var observedElement) && observedElement.TryGetInt64(out var observedUnix)
+            ? TimeUtil.FromUnix(observedUnix)
+            : TimeUtil.FromUnix(TimeUtil.NowUnix());
+        var currentMind = _config.Raw.Mind;
+        var mindResult = ApplyMindOps(
+            parsed,
+            requestedMood && currentMind.MoodEnabled,
+            requestedSelf && currentMind.SelfMemoryEnabled,
+            baseRevision,
+            observedAt,
+            applied.BatchId);
+        var warnings = applied.Warnings.Concat(mindResult.Warnings).ToArray();
+        var lines = applied.AppliedDescriptions
+            .Concat(mindResult.AppliedLines.Select(line => line.Length > 60 ? line[..60] + "…" : line))
+            .ToArray();
+        _summaryRecords.MarkApplied(item.SessionId, applied.BatchId,
+            applied.Applied + mindResult.Applied, applied.Skipped + mindResult.Skipped,
+            warnings, lines, TimeUtil.NowUnix());
+        _log.LogInformation("WAL 重放总结：batch={Batch} 成功 {Applied}",
+            applied.BatchId, applied.Applied + mindResult.Applied);
         _wal.Remove(item.Id);
     }
 
@@ -1536,7 +2463,15 @@ public sealed class ChatRuntime : IAsyncDisposable
             .Append(persona.BotName).Append('|')
             .Append(persona.Persona).Append('|')
             .Append(persona.Rules).Append('|')
-            .Append(persona.ExtraRules);
+            .Append(persona.ExtraRules).Append('|')
+            .Append(PromptAssembler.RenderStance(persona) ?? string.Empty).Append('|')
+            .Append(_config.Raw.Mind.MoodEnabled).Append('|')
+            .Append(_config.Raw.Mind.SelfMemoryEnabled);
+        // 心情与专属记忆的“内容”故意不放进指纹：更新后只给新会话用，不能逼其他活动会话重建。
+        if (_memoryView is not null)
+        {
+            builder.Append('|').Append(_memoryView.Fingerprint);
+        }
 
         foreach (var spec in ParamRegistry.All.Where(s => s.BreaksCache))
         {
@@ -1548,8 +2483,7 @@ public sealed class ChatRuntime : IAsyncDisposable
 
     private bool IsPaused(string chatId)
     {
-        var settings = _config.Raw;
-        return settings.Chats.TryGetValue(chatId, out var chat) && chat.Paused;
+        return _config.IsPaused(chatId);
     }
 
     private static string Mask(string chatId) =>
@@ -1620,6 +2554,11 @@ public sealed class ChatRuntime : IAsyncDisposable
         public int ConsecutiveUnanswered { get; set; }
 
         public string LastSummary { get; set; } = string.Empty;
+
+        /// <summary>本会话开场时的立场/开关，用于判断总结时是否需要重新组装提示词。</summary>
+        public string? SessionStanceText { get; set; }
+
+        public MindSettings? SessionMindSettings { get; set; }
 
         public string? Fingerprint { get; set; }
 

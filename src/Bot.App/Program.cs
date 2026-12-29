@@ -1,7 +1,10 @@
 using System.Diagnostics;
+using System.Text;
 using System.Windows.Forms;
 using Bot.Core;
+using Bot.Core.Config;
 using Bot.Core.Memory;
+using Bot.Core.Vision;
 
 namespace Bot.App;
 
@@ -26,6 +29,19 @@ internal static class Program
         {
             var target = args.Length > dumpIndex + 1 ? args[dumpIndex + 1] : "设置说明.md";
             ParamDoc.Write(target);
+            return;
+        }
+
+        // 运维诊断：用本机 Windows OCR 读一张图并写结果文件（不启动机器人、不联网）。
+        // 用法：Bot.App.exe --ocr <图片路径> [结果文件]；结果文件默认 ocr-result.txt。
+        var ocrIndex = Array.FindIndex(args, a => string.Equals(a, "--ocr", StringComparison.OrdinalIgnoreCase));
+        if (ocrIndex >= 0)
+        {
+            var imagePath = args.Length > ocrIndex + 1 ? args[ocrIndex + 1] : string.Empty;
+            var outputPath = args.Length > ocrIndex + 2
+                ? args[ocrIndex + 2]
+                : Path.Combine(Environment.CurrentDirectory, "ocr-result.txt");
+            Environment.ExitCode = RunOcrProbe(imagePath, outputPath);
             return;
         }
 
@@ -54,7 +70,7 @@ internal static class Program
             }
             else
             {
-                MessageBox.Show("启动失败：\n" + ex.Message + "\n\n日志目录：" + AppPaths.LogDirectory,
+                MessageBox.Show("启动失败：\n" + ex.Message + "\n\n日志目录：" + host.LogDirectory,
                     "聊天机器人", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
 
@@ -94,37 +110,120 @@ internal static class Program
         }
     }
 
-    /// <summary>一次性清空事件记忆：先备份 data\bot.db*，再 DELETE event 并重建 FTS。</summary>
+    /// <summary>运维诊断：用本机 Windows OCR 读一张图，把引擎状态、原始结果与规范化结果写到文件。</summary>
+    private static int RunOcrProbe(string imagePath, string outputPath)
+    {
+        var report = new StringBuilder();
+        try
+        {
+            var engine = new WindowsOcrEngine();
+            report.AppendLine("engine=" + engine.Name);
+            report.AppendLine("status=" + engine.Status);
+            if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
+            {
+                report.AppendLine("ok=false");
+                report.AppendLine("error=图片文件不存在");
+                WriteReport(outputPath, report);
+                return 2;
+            }
+
+            var bytes = File.ReadAllBytes(imagePath);
+            var result = engine.ReadTextAsync(bytes, CancellationToken.None).GetAwaiter().GetResult();
+            report.AppendLine("image=" + Path.GetFileName(imagePath));
+            report.AppendLine("bytes=" + bytes.Length);
+            report.AppendLine("ok=" + (result.Ok ? "true" : "false"));
+            if (!result.Ok)
+            {
+                report.AppendLine("error=" + result.Error);
+                WriteReport(outputPath, report);
+                return 1;
+            }
+
+            var normalized = ImageTextProcessor.NormalizeAndTruncate(result.Text, 300);
+            report.AppendLine("[raw]");
+            report.AppendLine(result.Text ?? string.Empty);
+            report.AppendLine("[/raw]");
+            report.AppendLine("[normalized]");
+            report.AppendLine(normalized.Text);
+            report.AppendLine("[/normalized]");
+            report.AppendLine("truncated=" + (normalized.Truncated ? "true" : "false"));
+            WriteReport(outputPath, report);
+            return normalized.IsEmpty ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            report.AppendLine("ok=false");
+            report.AppendLine("error=" + ex.Message);
+            WriteReport(outputPath, report);
+            return 1;
+        }
+    }
+
+    private static void WriteReport(string outputPath, StringBuilder report)
+    {
+        var full = Path.GetFullPath(outputPath);
+        var directory = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        File.WriteAllText(full, report.ToString(), new UTF8Encoding(false));
+    }
+
+    /// <summary>一次性清空事件记忆：按当前连接（合并开启时含另一边）备份对应库，再清事件与待重放总结。</summary>
     private static void ClearEvents()
     {
         var trace = Path.Combine(AppContext.BaseDirectory, "clear-events.log");
         try
         {
-            File.AppendAllText(trace, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} start root={AppPaths.Root} db={AppPaths.DbFile}{Environment.NewLine}");
-            Directory.CreateDirectory(AppPaths.Root);
-
-            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-            var backupDir = Path.Combine(AppPaths.Root, "backup-before-clear-" + stamp);
-            Directory.CreateDirectory(backupDir);
-            foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
+            using var running = new Mutex(true, MutexName, out var createdNew);
+            if (!createdNew)
             {
-                var source = AppPaths.DbFile + suffix;
-                if (File.Exists(source))
+                throw new InvalidOperationException("机器人仍在运行，请先退出托盘程序再清空事件记忆。");
+            }
+
+            var settings = SettingsStore.Load(AppPaths.SettingsFile, out _);
+            var active = AppPaths.ResolveConnectionType(settings);
+            var targets = new List<ProfileStorage> { AppPaths.ResolveProfile(active) };
+            if (settings.CrossSourceMemory.Enabled && active is "qq" or "snowluma")
+            {
+                var other = AppPaths.ResolveProfile(active == "qq" ? "snowluma" : "qq");
+                if (File.Exists(other.DbFile))
                 {
-                    File.Copy(source, Path.Combine(backupDir, Path.GetFileName(source)));
+                    targets.Add(other);
                 }
             }
 
-            using var db = new Db(AppPaths.DbFile);
-            db.Initialize();
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            foreach (var target in targets)
+            {
+                if (!File.Exists(target.DbFile))
+                {
+                    File.AppendAllText(trace, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} skip source={target.Source} db={target.DbFile} (不存在){Environment.NewLine}");
+                    continue;
+                }
 
-            var cleared = new EventStore(db, SystemClock.Instance, new MemoryOpLog(db)).ClearAll();
+                Directory.CreateDirectory(target.Root);
+                var backupDir = Path.Combine(target.Root, "backup-before-clear-" + stamp);
+                Directory.CreateDirectory(backupDir);
+                foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
+                {
+                    var source = target.DbFile + suffix;
+                    if (File.Exists(source))
+                    {
+                        File.Copy(source, Path.Combine(backupDir, Path.GetFileName(source)));
+                    }
+                }
 
-            // 启动恢复会把 summary_raw 重放成事件；不删掉的话，下次启动旧事件会回来。
-            db.Exec("DELETE FROM wal_pending WHERE kind='summary_raw'");
-
-            File.AppendAllText(trace, $"cleared={cleared} backup={backupDir}{Environment.NewLine}");
-            Console.WriteLine($"已清空 {cleared} 条事件记忆；备份目录：{backupDir}");
+                using var db = new Db(target.DbFile);
+                db.Initialize();
+                var cleared = new EventStore(db, SystemClock.Instance, new MemoryOpLog(db)).ClearAll();
+                // 启动恢复会把 summary_raw 重放成事件；只删当前目标库里的待重放原文。
+                db.Exec("DELETE FROM wal_pending WHERE kind='summary_raw'");
+                File.AppendAllText(trace, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} cleared={cleared} source={target.Source} db={target.DbFile} backup={backupDir}{Environment.NewLine}");
+                Console.WriteLine($"已清空 {target.Source} 的 {cleared} 条事件记忆；备份目录：{backupDir}");
+            }
         }
         catch (Exception ex)
         {

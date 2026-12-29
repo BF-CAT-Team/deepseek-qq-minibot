@@ -3,7 +3,7 @@ namespace Bot.Core.Memory;
 /// <summary>文档 3.6 的 DDL。除原文列之外只加了两处：<c>chat.kind</c> 与 <c>person.union_open_id</c>（见注释）。</summary>
 public static class Schema
 {
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 7;
 
     public const string Ddl = """
         -- 群/会话配置
@@ -75,6 +75,7 @@ public static class Schema
           location_label TEXT    NOT NULL DEFAULT '',      -- 展示名：群名（v1.2 补充，避免把不透明 chat_id 写进 prompt）
           detail         TEXT    NOT NULL,
           importance     INTEGER NOT NULL DEFAULT 3,
+          event_kind     TEXT    NOT NULL DEFAULT 'trivia', -- trivia=琐事（到期归档）/ important=重要（不自动归档）
           pinned         INTEGER NOT NULL DEFAULT 0,
           status         TEXT    NOT NULL DEFAULT 'active',
           last_used_at   INTEGER,
@@ -285,5 +286,33 @@ public static class Schema
           created_at    INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS ix_sticker_log_chat ON sticker_log(chat_id, created_at);
+
+        -- 工具调用记录（网页「联网搜索」展示用）。
+        -- 工具指令和结果本来就是临时上下文，不进主对话历史；这里单独留存以供核对回答依据。
+        CREATE TABLE IF NOT EXISTS tool_trace (
+          id                INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id        TEXT NOT NULL,
+          chat_id           TEXT NOT NULL,
+          seq               INTEGER NOT NULL,
+          attempt           INTEGER NOT NULL DEFAULT 1,
+          tool              TEXT NOT NULL DEFAULT '',
+          status            TEXT NOT NULL,
+          command           TEXT NOT NULL DEFAULT '',
+          query             TEXT NOT NULL DEFAULT '',
+          error_code        TEXT,
+          error_message     TEXT,
+          result_count      INTEGER NOT NULL DEFAULT 0,
+          search_latency_ms INTEGER,
+          results_json      TEXT NOT NULL DEFAULT '[]',
+          result_block      TEXT NOT NULL DEFAULT '',
+          summary_prompt    TEXT,
+          summary_text      TEXT,
+          injected_block    TEXT,
+          usage_json        TEXT,
+          final_reply       TEXT NOT NULL DEFAULT '',
+          created_at        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_tool_trace_session ON tool_trace(session_id, id);
+        CREATE INDEX IF NOT EXISTS ix_tool_trace_chat_time ON tool_trace(chat_id, created_at);
         """;
 }

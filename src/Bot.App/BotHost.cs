@@ -3,8 +3,10 @@ using Bot.Core.Abstractions;
 using Bot.Core.Config;
 using Bot.Core.Memory;
 using Bot.Core.Runtime;
+using Bot.Core.Search;
 using Bot.Core.Text;
 using Bot.QQ;
+using Bot.SnowLuma;
 using Microsoft.Extensions.Logging;
 
 namespace Bot.App;
@@ -17,27 +19,59 @@ public sealed class BotHost : IAsyncDisposable
 {
     private readonly CancellationTokenSource _cts = new();
     private readonly ModelProvider _models;
-    private AppSettings _settings = new();
+    private readonly WebSearchProvider _webSearch;
+    private AppSettings _settings;
+    private readonly string? _settingsLoadError;
     private bool _started;
 
     public BotHost()
     {
+        _settings = SettingsStore.Load(AppPaths.SettingsFile, out _settingsLoadError);
+        ActiveConnection = AppPaths.ResolveConnectionType(_settings);
+        Profile = AppPaths.ResolveProfile(ActiveConnection);
+        Directory.CreateDirectory(Profile.Root);
+        Directory.CreateDirectory(Profile.LogDirectory);
+        Directory.CreateDirectory(Profile.StickerDirectory);
         LoggerFactory = Microsoft.Extensions.Logging.LoggerFactory.Create(builder =>
         {
             builder.SetMinimumLevel(LogLevel.Information);
-            builder.AddProvider(new FileLoggerProvider(AppPaths.LogDirectory));
+            builder.AddProvider(new FileLoggerProvider(Profile.LogDirectory));
         });
 
         Log = LoggerFactory.CreateLogger<BotHost>();
         _models = new ModelProvider(LoggerFactory.CreateLogger<Bot.Core.Llm.DeepSeekChatModel>());
-        Db = new Db(AppPaths.DbFile);
+        _webSearch = new WebSearchProvider();
+        Ocr = new WindowsOcrEngine();
+        Db = new Db(Profile.DbFile);
+        // 真实连接（官方 QQ / SnowLuma）共用 data\mind.db；Mock 单独隔离，避免试聊污染真实状态。
+        var mindPath = ActiveConnection == "mock"
+            ? Path.Combine(Profile.Root, "mind.db")
+            : Path.Combine(AppPaths.Root, "mind.db");
+        MindDb = new Db(mindPath);
     }
 
     public ILoggerFactory LoggerFactory { get; }
 
     public ILogger<BotHost> Log { get; }
 
+    /// <summary>本地图片 OCR 引擎（Windows 自带）。功能默认关闭；开关在调参页「图片 OCR」。</summary>
+    public IOcrEngine Ocr { get; }
+
     public Db Db { get; }
+
+    public Db MindDb { get; }
+
+    public MindStateStore Mind { get; private set; } = null!;
+
+    public ProfileStorage Profile { get; }
+
+    public string LogDirectory => Profile.LogDirectory;
+
+    public string DataDirectory => Profile.Root;
+
+    public string ActiveConnection { get; }
+
+    public UnifiedMemoryView UnifiedMemory { get; private set; } = null!;
 
     public ConfigService Config { get; private set; } = new(new AppSettings());
 
@@ -83,21 +117,19 @@ public sealed class BotHost : IAsyncDisposable
 
     public async Task StartAsync()
     {
-        Directory.CreateDirectory(AppPaths.Root);
-
-        _settings = SettingsStore.Load(AppPaths.SettingsFile, out var loadError);
-        if (loadError is not null)
+        if (_settingsLoadError is not null)
         {
-            Log.LogWarning(loadError);
+            Log.LogWarning(_settingsLoadError);
         }
 
-        Config = new ConfigService(_settings);
+        Config = new ConfigService(_settings, ActiveConnection);
         foreach (var warning in Config.Warnings)
         {
             Log.LogWarning("配置告警：{Warning}", warning);
         }
 
         Db.Initialize();
+        Mind = new MindStateStore(MindDb);
 
         OpLog = new MemoryOpLog(Db);
         Identity = new IdentityService(Db, Config, SystemClock.Instance, OpLog);
@@ -110,15 +142,16 @@ public sealed class BotHost : IAsyncDisposable
         Events = new EventStore(Db, SystemClock.Instance, OpLog, LoggerFactory.CreateLogger<EventStore>());
         Retrieval = new RetrievalService(Events, new BigramTokenizer(), LoggerFactory.CreateLogger<RetrievalService>());
         Sessions = new SessionManager(Db, SystemClock.Instance, LoggerFactory.CreateLogger<SessionManager>());
-        Stickers = new StickerStore(Db, AppPaths.StickerDirectory);
+        Stickers = new StickerStore(Db, Profile.StickerDirectory);
         Wal = new WalStore(Db);
         Inspector = new SessionInspector(Db, Sessions, new RequestLogStore(Db), Estimator);
         Assembler = new PromptAssembler(Estimator);
-        Framework = new PromptFrameworkService(Config, Assembler, Estimator);
+        Framework = new PromptFrameworkService(Config, Assembler, Estimator, Mind);
 
         var summaryApplier = new SummaryApplier(
             Db, Identity, Events, OpLog, SystemClock.Instance, LoggerFactory.CreateLogger<SummaryApplier>());
 
+        UnifiedMemory = CreateUnifiedMemory();
         Adapter = CreateAdapter();
         Runtime = new ChatRuntime(
             Db,
@@ -136,7 +169,11 @@ public sealed class BotHost : IAsyncDisposable
             Adapter,
             _models,
             LoggerFactory.CreateLogger<ChatRuntime>(),
-            stickers: Stickers);
+            stickers: Stickers,
+            memoryView: UnifiedMemory,
+            mind: Mind,
+            ocr: Ocr,
+            webSearch: _webSearch);
 
         Adapter.MessageReceived += message => Runtime.EnqueueAsync(message);
 
@@ -148,7 +185,8 @@ public sealed class BotHost : IAsyncDisposable
 
         _started = true;
 
-        Log.LogInformation("机器人已启动｜适配器={Adapter}｜数据目录={Root}", AdapterName, AppPaths.Root);
+        Log.LogInformation("机器人已启动 v{Version}｜适配器={Adapter}｜图片 OCR={Ocr}｜数据目录={Root}",
+            AppVersion.Current, AdapterName, Ocr.Status, Profile.Root);
     }
 
     public void SaveSettings(AppSettings settings)
@@ -156,6 +194,10 @@ public sealed class BotHost : IAsyncDisposable
         _settings = settings;
         SettingsStore.Save(AppPaths.SettingsFile, settings);
         Config.Update(settings);
+        if (UnifiedMemory is not null)
+        {
+            UnifiedMemory.Enabled = settings.CrossSourceMemory.Enabled && UnifiedMemory.HasOther;
+        }
     }
 
     public void RebuildSettings(Action<AppSettings> mutate)
@@ -166,21 +208,63 @@ public sealed class BotHost : IAsyncDisposable
 
     private IChatAdapter CreateAdapter()
     {
-        var qq = _settings.Qq;
-        var logger = LoggerFactory.CreateLogger<QqChatAdapter>();
-
-        if (string.Equals(qq.Adapter, "qq", StringComparison.OrdinalIgnoreCase))
+        if (ActiveConnection == "qq")
         {
+            var qq = _settings.Qq;
             if (string.IsNullOrWhiteSpace(qq.AppId) || string.IsNullOrWhiteSpace(qq.Secret))
             {
-                Log.LogWarning("QQ 适配器缺少 AppId / Secret，本次使用 Mock 适配器");
-                return new MockChatAdapter();
+                Log.LogWarning("QQ 官方连接缺少 AppId / Secret，本次不启动消息收发");
+                return new UnavailableChatAdapter("qq", "官方 QQ 配置不完整：请填写 AppID 和 AppSecret 后重启");
             }
 
-            return new QqChatAdapter(qq, logger, null, LoggerFactory.CreateLogger<Bot.QQ.QqGateway>());
+            return new QqChatAdapter(qq, LoggerFactory.CreateLogger<QqChatAdapter>(), null, LoggerFactory.CreateLogger<Bot.QQ.QqGateway>());
+        }
+
+        if (ActiveConnection == "snowluma")
+        {
+            var snow = _settings.SnowLuma;
+            if (!Uri.TryCreate(snow.WsUrl, UriKind.Absolute, out var uri)
+                || (uri.Scheme != "ws" && uri.Scheme != "wss"))
+            {
+                Log.LogWarning("SnowLuma WebSocket 地址无效，本次不启动消息收发");
+                return new UnavailableChatAdapter("snowluma", "SnowLuma 地址无效：需要 ws:// 或 wss:// 地址，修改后重启");
+            }
+
+            return new SnowLumaAdapter(snow, LoggerFactory.CreateLogger<SnowLumaAdapter>());
         }
 
         return new MockChatAdapter();
+    }
+
+    private UnifiedMemoryView CreateUnifiedMemory()
+    {
+        Db? other = null;
+        var otherPath = AppPaths.OtherDatabase(ActiveConnection);
+        if (_settings.CrossSourceMemory.Enabled && ActiveConnection is "qq" or "snowluma" && File.Exists(otherPath))
+        {
+            try
+            {
+                other = new Db(otherPath, readOnly: true);
+                _ = other.ScalarLong("SELECT COUNT(*) FROM person");
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning(ex, "另一份记忆暂不可读，本次只使用当前连接自己的记忆：{Path}", otherPath);
+                other?.Dispose();
+                other = null;
+            }
+        }
+
+        return new UnifiedMemoryView(
+            Db,
+            Identity,
+            Events,
+            Retrieval,
+            Config,
+            SystemClock.Instance,
+            other,
+            _settings.CrossSourceMemory.Enabled,
+            LoggerFactory.CreateLogger<UnifiedMemoryView>());
     }
 
     public async Task StopAsync()
@@ -213,7 +297,9 @@ public sealed class BotHost : IAsyncDisposable
         }
 
         await Adapter.DisposeAsync().ConfigureAwait(false);
+        UnifiedMemory?.Dispose();
         _models.Dispose();
+        _webSearch.Dispose();
         _started = false;
     }
 
@@ -221,6 +307,7 @@ public sealed class BotHost : IAsyncDisposable
     {
         await StopAsync().ConfigureAwait(false);
         LoggerFactory.Dispose();
+        MindDb.Dispose();
         Db.Dispose();
         _cts.Dispose();
     }

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Bot.Core.Config;
 using Bot.Core.Domain;
+using Bot.Core.Vision;
 
 namespace Bot.QQ;
 
@@ -264,6 +265,47 @@ public sealed class QqApi
         using var response = await SendAuthorizedAsync(HttpMethod.Post, $"/v2/users/{openId}/messages",
             BuildMediaMessagePayload(fileInfo, msgId, msgSeq), cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 下载入站图片附件。平台给的临时地址多数可直接 GET；若遇到 401/403，只在确认是
+    /// 腾讯域名的附件地址时才带 <c>Authorization: QQBot {token}</c> 重试一次，避免把票据发给任意主机。
+    /// </summary>
+    public async Task<byte[]?> DownloadImageAsync(string url, CancellationToken cancellationToken)
+    {
+        var first = await ImageFetch.TryGetAsync(_http, url, null, cancellationToken).ConfigureAwait(false);
+        if (first.Bytes is not null)
+        {
+            return first.Bytes;
+        }
+
+        if (first.StatusCode is 401 or 403 && IsTrustedAttachmentHost(url))
+        {
+            var token = await GetTokenAsync(cancellationToken).ConfigureAwait(false);
+            var second = await ImageFetch.TryGetAsync(_http, url, "QQBot " + token, cancellationToken)
+                .ConfigureAwait(false);
+            return second.Bytes;
+        }
+
+        return null;
+    }
+
+    private static bool IsTrustedAttachmentHost(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        var host = uri.Host;
+        return host.Equals("qq.com", StringComparison.OrdinalIgnoreCase)
+               || host.EndsWith(".qq.com", StringComparison.OrdinalIgnoreCase)
+               || host.Equals("qq.com.cn", StringComparison.OrdinalIgnoreCase)
+               || host.EndsWith(".qq.com.cn", StringComparison.OrdinalIgnoreCase)
+               || host.Equals("qpic.cn", StringComparison.OrdinalIgnoreCase)
+               || host.EndsWith(".qpic.cn", StringComparison.OrdinalIgnoreCase)
+               || host.Equals("gtimg.cn", StringComparison.OrdinalIgnoreCase)
+               || host.EndsWith(".gtimg.cn", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<HttpResponseMessage> SendAuthorizedAsync(HttpMethod method, string path, object? payload,

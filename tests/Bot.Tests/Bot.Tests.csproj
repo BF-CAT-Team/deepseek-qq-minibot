@@ -12,6 +12,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Bot.Core\Bot.Core.csproj" />
     <ProjectReference Include="..\..\src\Bot.QQ\Bot.QQ.csproj" />
+    <ProjectReference Include="..\..\src\Bot.SnowLuma\Bot.SnowLuma.csproj" />
   </ItemGroup>
 
   <ItemGroup>

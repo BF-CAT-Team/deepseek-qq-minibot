@@ -139,9 +139,9 @@ public sealed class QqMapperTests
     }
 
     [Fact]
-    public void MediaOnlyMessage_IsDropped()
+    public void ImageOnlyMessage_IsKeptWithImageReference()
     {
-        // 机器人看不到图片，也不该把"对方发了张图"编进对话。
+        // 图片消息现在是“带图片引用的空文本消息”：是否真正进 prompt 由运行时 OCR 开关与结果决定。
         const string image = """
             {"op":0,"t":"GROUP_MESSAGE_CREATE","s":50,"d":{
               "id":"MSG-8","content":" ","group_openid":"GRP",
@@ -149,7 +149,13 @@ public sealed class QqMapperTests
               "attachments":[{"content_type":"image/jpeg","filename":"a.jpg","url":"https://x/y"}]}}
             """;
 
-        Assert.Null(Map(image));
+        var mapped = Map(image);
+        Assert.NotNull(mapped);
+        Assert.Equal(string.Empty, mapped!.Content);
+        var refImage = Assert.Single(mapped.Images);
+        Assert.Equal("https://x/y", refImage.Url);
+        Assert.Equal("a.jpg", refImage.FileName);
+        Assert.Equal("image/jpeg", refImage.ContentType);
 
         var text = Map("""
             {"op":0,"t":"GROUP_MESSAGE_CREATE","s":52,"d":{
@@ -158,9 +164,32 @@ public sealed class QqMapperTests
               "attachments":[{"content_type":"image/jpeg","filename":"a.jpg","url":"https://x/y"}]}}
             """);
 
-        // 带文字的消息照常进对话，但只保留文字部分。
+        // 带文字的消息照常进对话，文字与图片引用并存。
         Assert.NotNull(text);
         Assert.Equal("看这张图", text!.Content);
+        Assert.Single(text.Images);
+    }
+
+    [Fact]
+    public void NonImageAttachments_AreStillDropped()
+    {
+        const string audio = """
+            {"op":0,"t":"GROUP_MESSAGE_CREATE","s":53,"d":{
+              "id":"MSG-11","content":"","group_openid":"GRP",
+              "author":{"member_openid":"M1"},
+              "attachments":[{"content_type":"audio/mpeg","filename":"a.mp3","url":"https://x/y.mp3"}]}}
+            """;
+
+        Assert.Null(Map(audio));
+
+        // content_type 缺失时按文件扩展名判断；非图片扩展名不算图片。
+        const string unknown = """
+            {"op":0,"t":"GROUP_MESSAGE_CREATE","s":54,"d":{
+              "id":"MSG-12","content":"","group_openid":"GRP",
+              "author":{"member_openid":"M1"},
+              "attachments":[{"filename":"a.mp4","url":"https://x/y.mp4"}]}}
+            """;
+        Assert.Null(Map(unknown));
     }
 
     [Fact]

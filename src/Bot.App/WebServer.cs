@@ -5,6 +5,7 @@ using Bot.Core.Config;
 using Bot.Core.Domain;
 using Bot.Core.Memory;
 using Bot.Core.Runtime;
+using Bot.SnowLuma;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -47,6 +48,14 @@ public sealed class WebServer : IAsyncDisposable
 
         var app = builder.Build();
 
+        // 本地配置页更新后不能拿浏览器缓存里的旧 JS 继续用；否则新面板/新字段会“看起来不存在”。
+        app.Use(async (context, next) =>
+        {
+            context.Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+            context.Response.Headers["Pragma"] = "no-cache";
+            await next();
+        });
+
         app.MapGet("/", () => Results.Content(WebPage.Html, "text/html; charset=utf-8"));
         app.MapGet("/api/status", () => Results.Json(BuildStatus(), Json));
         app.MapGet("/api/config", () => Results.Json(BuildConfig(), Json));
@@ -55,15 +64,26 @@ public sealed class WebServer : IAsyncDisposable
         app.MapPost("/api/params", SaveParams);
         app.MapGet("/api/rules", () => Results.Json(BuildRules(), Json));
         app.MapPost("/api/rules", SaveRules);
+        app.MapGet("/api/stance", () => Results.Json(BuildStance(), Json));
+        app.MapPost("/api/stance", SaveStance);
+        app.MapGet("/api/mind", () => Results.Json(BuildMind(), Json));
+        app.MapPost("/api/mind/settings", SaveMindSettings);
+        app.MapPost("/api/mind/clear", ClearMind);
         app.MapPost("/api/test", TestConnection);
+        app.MapPost("/api/test/snowluma", TestSnowLuma);
         app.MapGet("/api/persons", (int? page, int? pageSize) => Results.Json(ListPersons(page, pageSize), Json));
         app.MapGet("/api/events", (string? q, int? page, int? pageSize) => Results.Json(ListEvents(q, page, pageSize), Json));
+        app.MapPost("/api/events/kind", SetEventKind);
         app.MapGet("/api/session", GetSession);
+        app.MapGet("/api/tool-calls", (int? limit) =>
+            Results.Json(new ToolTraceStore(_host.Db).RecentSearchCalls(Math.Clamp(limit ?? 20, 1, 100)), Json));
         app.MapGet("/api/prompt-framework", () => Results.Json(_host.Framework.Build(), Json));
+        app.MapGet("/api/summary-prompt", () => Results.Json(_host.Framework.BuildSummaryPrompt(), Json));
         app.MapPost("/api/simulate", Simulate);
         app.MapPost("/api/rotate", Rotate);
         app.MapPost("/api/memory/forget", Forget);
         app.MapPost("/api/memory/rollback", Rollback);
+        app.MapPost("/api/memory/merge", SetMemoryMerge);
         app.MapGet("/api/stickers", () => Results.Json(ListStickers(), Json));
         app.MapPost("/api/stickers", SaveSticker);
         app.MapPost("/api/stickers/test", TestStickers);
@@ -95,30 +115,56 @@ public sealed class WebServer : IAsyncDisposable
         var since = new DateTimeOffset(DateTime.Today).ToUnixTimeSeconds();
         var cost = new RequestLogStore(db).Summarize(null, since);
         var adapterStatus = DescribeAdapter();
+        var memory = _host.UnifiedMemory;
+        var configured = AppPaths.ResolveConnectionType(_host.Settings);
 
         return new
         {
+            version = AppVersion.Current,
             adapter = _host.AdapterName,
             connected = adapterStatus.Online,
             adapterStatus,
+            connection = new
+            {
+                configured,
+                running = _host.ActiveConnection,
+                pendingRestart = !string.Equals(configured, _host.ActiveConnection, StringComparison.OrdinalIgnoreCase),
+                mergedEnabled = _host.Settings.CrossSourceMemory.Enabled,
+                mergedActive = memory.Enabled,
+                otherAvailable = memory.HasOther,
+            },
             qq = new
             {
-                configured = string.Equals(_host.Settings.Qq.Adapter, "qq", StringComparison.OrdinalIgnoreCase),
+                configured = configured == "qq",
                 appIdSet = !string.IsNullOrWhiteSpace(_host.Settings.Qq.AppId),
                 secretSet = !string.IsNullOrWhiteSpace(_host.Settings.Qq.Secret),
                 runningAdapter = _host.AdapterName,
             },
-            persons = db.ScalarLong("SELECT COUNT(*) FROM person WHERE status='active'"),
-            events = db.ScalarLong("SELECT COUNT(*) FROM event WHERE status='active'"),
-            archived = db.ScalarLong("SELECT COUNT(*) FROM event WHERE status='archived'"),
+            snowLuma = new
+            {
+                configured = configured == "snowluma",
+                tokenSet = !string.IsNullOrWhiteSpace(_host.Settings.SnowLuma.AccessToken),
+                running = _host.ActiveConnection == "snowluma",
+            },
+            persons = memory.MergedPersons().Count,
+            events = memory.MergedEvents().Count(e => e.Event.Status == "active"),
+            archived = memory.MergedEvents().Count(e => e.Event.Status == "archived"),
             stickers = db.ScalarLong("SELECT COUNT(*) FROM sticker WHERE enabled=1"),
+            ocr = new
+            {
+                name = _host.Ocr.Name,
+                available = _host.Ocr.IsAvailable,
+                status = _host.Ocr.Status,
+                enabled = _host.Config.ForChat(string.Empty).ImageOcrEnabled,
+            },
             todayTokens = cost.PromptTokens + cost.CompletionTokens,
             todayRequests = cost.Requests,
             cacheHitRatio = Math.Round(cost.PrefixHitRatio, 4),
             walPending = _host.Wal.Count(),
             chats = _host.Runtime.Snapshot().Select(c => DescribeChat(c)),
             warnings = _host.Config.Warnings,
-            dataDirectory = AppPaths.Root,
+            memoryMergeFingerprint = memory.Fingerprint,
+            dataDirectory = _host.DataDirectory,
         };
     }
 
@@ -164,33 +210,25 @@ public sealed class WebServer : IAsyncDisposable
 
     private AdapterStatus DescribeAdapter()
     {
-        var qq = _host.Settings.Qq;
-        var wantsQq = string.Equals(qq.Adapter, "qq", StringComparison.OrdinalIgnoreCase);
-        var runningQq = string.Equals(_host.AdapterName, "qq", StringComparison.OrdinalIgnoreCase);
+        var configured = AppPaths.ResolveConnectionType(_host.Settings);
+        var running = _host.ActiveConnection;
         var status = _host.Adapter.Status;
-
-        if (wantsQq && !runningQq)
+        static string Label(string type) => type switch
         {
-            var missing = string.IsNullOrWhiteSpace(qq.AppId) || string.IsNullOrWhiteSpace(qq.Secret);
-            return status with
-            {
-                Online = false,
-                State = "error",
-                Summary = missing
-                    ? "配置为 QQ 官方机器人，但 AppID / AppSecret 未填齐，本次已回退为 Mock"
-                    : "配置为 QQ，但当前进程仍运行 Mock（切换适配器后需要重启程序）",
-                Detail = "当前生效的适配器：" + _host.AdapterName,
-            };
-        }
+            "qq" => "官方 QQ",
+            "snowluma" => "SnowLuma",
+            "mock" => "Mock",
+            _ => type,
+        };
 
-        if (!wantsQq && runningQq)
+        if (!string.Equals(configured, running, StringComparison.OrdinalIgnoreCase))
         {
             return status with
             {
                 Online = false,
                 State = "pending-restart",
-                Summary = "配置已改为 Mock，但当前进程仍连着 QQ 网关（重启后生效）",
-                Detail = "当前生效的适配器：qq",
+                Summary = $"配置已选择 {Label(configured)}，当前进程仍为 {Label(running)}；重启后只运行选中的这一条连接",
+                Detail = "当前生效的适配器：" + _host.AdapterName,
             };
         }
 
@@ -217,6 +255,20 @@ public sealed class WebServer : IAsyncDisposable
             qq["secretSet"] = hasSecret;
         }
 
+        var snow = node["snowLuma"]?.AsObject();
+        if (snow is not null)
+        {
+            var hasToken = !string.IsNullOrWhiteSpace(snow["accessToken"]?.GetValue<string>());
+            snow["accessToken"] = string.Empty;
+            snow["accessTokenSet"] = hasToken;
+        }
+
+        var connection = node["connection"]?.AsObject();
+        if (connection is not null)
+        {
+            connection["type"] = AppPaths.ResolveConnectionType(_host.Settings);
+        }
+
         return node;
     }
 
@@ -241,11 +293,20 @@ public sealed class WebServer : IAsyncDisposable
                 incoming.Qq.Secret = _host.Settings.Qq.Secret;
             }
 
+            if (string.IsNullOrWhiteSpace(incoming.SnowLuma.AccessToken))
+            {
+                incoming.SnowLuma.AccessToken = _host.Settings.SnowLuma.AccessToken;
+            }
+
+            var connectionType = AppPaths.ResolveConnectionType(incoming);
+            incoming.Connection.Type = connectionType;
+            // 旧字段只用于老版本/调试视图；运行选择以 connection.type 为准。
+            incoming.Qq.Adapter = connectionType == "qq" ? "qq" : "mock";
             incoming.Preset = Presets.Normalize(incoming.Preset);
             _host.SaveSettings(incoming);
 
             var warnings = _host.Config.Warnings.ToList();
-            if (!string.Equals(_host.AdapterName, incoming.Qq.Adapter, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(_host.ActiveConnection, connectionType, StringComparison.OrdinalIgnoreCase))
             {
                 warnings.Add("适配器已切换，需要重启程序才能生效");
             }
@@ -306,6 +367,167 @@ public sealed class WebServer : IAsyncDisposable
                 text = stored.Length == 0 ? PromptAssembler.DefaultRulesTemplate : stored,
                 warnings = _host.Config.Warnings,
             }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    // ------------------------------------------------------------------ 立场模块
+
+    private object BuildStance()
+    {
+        var persona = _host.Settings.Persona;
+        return new
+        {
+            enabled = persona.StanceEnabled,
+            mode = StancePresets.NormalizeMode(persona.StanceMode),
+            customText = persona.StanceCustom ?? string.Empty,
+            effectiveText = StancePresets.EffectiveText(persona),
+            presets = StancePresets.All.Select(item => new
+            {
+                id = item.Id,
+                name = item.Name,
+                description = item.Description,
+                text = item.Text.Trim(),
+            }),
+        };
+    }
+
+    private async Task<IResult> SaveStance(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            if (body is null)
+            {
+                return Results.BadRequest(new { error = "请求体为空" });
+            }
+
+            var current = _host.Settings.Persona;
+            var enabled = body["enabled"]?.GetValue<bool>() ?? current.StanceEnabled;
+            var mode = StancePresets.NormalizeMode(body["mode"]?.GetValue<string>() ?? current.StanceMode);
+            var custom = (body["customText"]?.GetValue<string>() ?? current.StanceCustom ?? string.Empty).Trim();
+            if (mode == StancePresets.Custom && custom.Length == 0)
+            {
+                return Results.BadRequest(new { error = "自定义立场不能为空" });
+            }
+
+            if (custom.Length > 2000)
+            {
+                return Results.BadRequest(new { error = "自定义立场不能超过 2000 字" });
+            }
+
+            _host.RebuildSettings(settings =>
+            {
+                settings.Persona.StanceEnabled = enabled;
+                settings.Persona.StanceMode = mode;
+                settings.Persona.StanceCustom = custom;
+            });
+
+            return Results.Json(new
+            {
+                ok = true,
+                stance = BuildStance(),
+                warnings = _host.Config.Warnings,
+            }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    // ------------------------------------------------------------------ 全局心情 / 专属记忆
+
+    private object BuildMind()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var snapshot = _host.Mind.Snapshot(now);
+        var enabled = _host.Settings.Mind;
+        return new
+        {
+            moodEnabled = enabled.MoodEnabled,
+            selfMemoryEnabled = enabled.SelfMemoryEnabled,
+            mood = snapshot.Mood,
+            moodStrength = Math.Round(snapshot.MoodStrength, 2),
+            intensity = snapshot.Mood == MoodCatalog.Normal ? string.Empty : MoodCatalog.IntensityLabel(snapshot.MoodStrength),
+            moodGuidance = MoodCatalog.Get(snapshot.Mood).Guidance,
+            moodAt = snapshot.MoodAt,
+            selfMemory = snapshot.SelfMemory,
+            selfMemoryUpdatedAt = snapshot.SelfMemoryUpdatedAt,
+            selfMemoryLimit = enabled.EffectiveSelfMemoryLimit,
+            moodHalfLifeHours = MindStateStore.MoodHalfLifeHours,
+            moodChoices = MoodCatalog.Names,
+        };
+    }
+
+    private async Task<IResult> SaveMindSettings(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            if (body is null)
+            {
+                return Results.BadRequest(new { error = "请求体为空" });
+            }
+
+            var current = _host.Settings.Mind;
+            var moodEnabled = body["moodEnabled"]?.GetValue<bool>() ?? current.MoodEnabled;
+            var selfEnabled = body["selfMemoryEnabled"]?.GetValue<bool>() ?? current.SelfMemoryEnabled;
+            var selfLimit = body["selfMemoryLimit"]?.GetValue<int>() ?? current.SelfMemoryLimit;
+            if (selfLimit < MindSettings.MinSelfMemoryLimit || selfLimit > MindSettings.MaxSelfMemoryLimit)
+            {
+                return Results.BadRequest(new
+                {
+                    error = $"专属记忆上限必须在 {MindSettings.MinSelfMemoryLimit}–{MindSettings.MaxSelfMemoryLimit} 字之间",
+                });
+            }
+
+            _host.RebuildSettings(settings =>
+            {
+                settings.Mind.MoodEnabled = moodEnabled;
+                settings.Mind.SelfMemoryEnabled = selfEnabled;
+                settings.Mind.SelfMemoryLimit = selfLimit;
+            });
+
+            return Results.Json(new
+            {
+                ok = true,
+                mind = BuildMind(),
+                warnings = _host.Config.Warnings,
+            }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private async Task<IResult> ClearMind(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            var target = (body?["target"]?.GetValue<string>() ?? string.Empty).Trim().ToLowerInvariant();
+            if (target is not ("mood" or "self" or "all"))
+            {
+                return Results.BadRequest(new { error = "target 只能是 mood / self / all" });
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            if (target is "mood" or "all")
+            {
+                _host.Mind.ClearMood(now);
+            }
+
+            if (target is "self" or "all")
+            {
+                _host.Mind.ClearSelfMemory(now);
+            }
+
+            return Results.Json(new { ok = true, mind = BuildMind() }, Json);
         }
         catch (Exception ex)
         {
@@ -449,6 +671,56 @@ public sealed class WebServer : IAsyncDisposable
         }
     }
 
+    /// <summary>用表单里尚未保存的地址/令牌实际握手并 get_login_info；失败不改变正在运行的连接。</summary>
+    private async Task<IResult> TestSnowLuma(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            var wsUrl = body?["wsUrl"]?.GetValue<string>()?.Trim() ?? string.Empty;
+            var token = body?["accessToken"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                token = _host.Settings.SnowLuma.AccessToken;
+            }
+
+            if (!Uri.TryCreate(wsUrl, UriKind.Absolute, out var uri) || (uri.Scheme != "ws" && uri.Scheme != "wss"))
+            {
+                return Results.Json(new { ok = false, error = "地址需要 ws:// 或 wss://" }, Json);
+            }
+
+            await using var adapter = new SnowLumaAdapter(new SnowLumaSettings
+            {
+                WsUrl = wsUrl,
+                AccessToken = token ?? string.Empty,
+                MaxEventAgeSeconds = 120,
+            });
+            await adapter.StartAsync(CancellationToken.None).ConfigureAwait(false);
+            var deadline = DateTime.UtcNow.AddSeconds(6);
+            while (DateTime.UtcNow < deadline)
+            {
+                var status = adapter.Status;
+                if (status.Online)
+                {
+                    return Results.Json(new { ok = true, message = "SnowLuma 登录成功，可接收群消息" }, Json);
+                }
+
+                if (status.State == "error")
+                {
+                    return Results.Json(new { ok = false, error = status.LastError ?? status.Summary }, Json);
+                }
+
+                await Task.Delay(100).ConfigureAwait(false);
+            }
+
+            return Results.Json(new { ok = false, error = adapter.Status.LastError ?? "6 秒内未完成连接和登录" }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.Json(new { ok = false, error = ex.Message }, Json);
+        }
+    }
+
     // ------------------------------------------------------------------ 记忆
 
     /// <summary>分页参数归一化：页大小 5–200，页码超出范围时收敛到最后一页。</summary>
@@ -462,18 +734,18 @@ public sealed class WebServer : IAsyncDisposable
 
     private object ListPersons(int? page, int? pageSize)
     {
-        var total = _host.Identity.CountActive();
+        var all = _host.UnifiedMemory.MergedPersons();
+        var total = all.Count;
         var (current, size, offset) = ResolvePaging(page, pageSize, total);
-        var items = _host.Identity.ListActivePage(offset, size).Select(p => new
+        var items = all.Skip(offset).Take(size).Select(x => new
         {
-            personId = p.PersonId,
-            openId = p.OpenId,
-            name = p.Name,
-            personality = p.Personality,
-            evaluation = p.Evaluation,
-            memoryText = p.MemoryText,
-            msgCount = p.MsgCount,
-            pinned = p.Pinned,
+            key = x.Person.PersonId,
+            name = x.Person.Name,
+            personality = x.Person.Personality,
+            evaluation = x.Person.Evaluation,
+            memoryText = x.Person.MemoryText,
+            msgCount = x.Person.MsgCount,
+            pinned = x.Person.Pinned,
         }).ToArray();
 
         return new { total, page = current, pageSize = size, items };
@@ -481,21 +753,58 @@ public sealed class WebServer : IAsyncDisposable
 
     private object ListEvents(string? query, int? page, int? pageSize)
     {
-        var total = _host.Events.Count(query);
+        var all = _host.UnifiedMemory.MergedEvents(query);
+        var total = all.Count;
         var (current, size, offset) = ResolvePaging(page, pageSize, total);
-        var items = _host.Events.Page(query, offset, size).Select(e => new
+        var items = all.Skip(offset).Take(size).Select(x => new
         {
-            eventId = e.EventId,
-            timeText = e.TimeText,
-            detail = e.Detail,
-            location = e.Location,
-            keywords = e.Keywords,
-            status = e.Status,
-            pinned = e.Pinned,
-            injectedCount = e.InjectedCount,
+            id = x.LocalEventId > 0 ? x.LocalEventId : x.OtherEventId,
+            source = x.LocalEventId > 0 ? "local" : "other",
+            timeText = x.Event.TimeText,
+            detail = x.Event.Detail,
+            status = x.Event.Status,
+            kind = x.Event.EventKind,
+            pinned = x.Event.Pinned,
+            injectedCount = x.Event.InjectedCount,
         }).ToArray();
 
         return new { total, page = current, pageSize = size, items };
+    }
+
+    private async Task<IResult> SetEventKind(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            if (body is null || body["id"] is not JsonValue idNode || !idNode.TryGetValue<long>(out var id) || id <= 0)
+            {
+                return Results.BadRequest(new { error = "缺少有效的事件 id" });
+            }
+
+            var source = (body["source"]?.GetValue<string>() ?? "local").Trim().ToLowerInvariant();
+            if (source is not ("local" or "other"))
+            {
+                return Results.BadRequest(new { error = "source 只能是 local 或 other" });
+            }
+
+            var kind = body["kind"]?.GetValue<string>() ?? string.Empty;
+            if (!EventKinds.TryParse(kind, out var normalized))
+            {
+                return Results.BadRequest(new { error = "kind 只能是 trivia 或 important" });
+            }
+
+            var ok = _host.UnifiedMemory.SetEventKind(source, id, normalized);
+            if (!ok)
+            {
+                return Results.NotFound(new { error = "没有找到这个事件" });
+            }
+
+            return Results.Json(new { ok = true, kind = normalized }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
     }
 
     /// <summary>
@@ -537,6 +846,7 @@ public sealed class WebServer : IAsyncDisposable
                     LiveState = string.Equals(live.SessionId, view.SessionId, StringComparison.Ordinal)
                         ? live.State.ToString().ToLowerInvariant()
                         : null,
+                    LiveSessionId = string.IsNullOrEmpty(live.SessionId) ? null : live.SessionId,
                 };
             }
 
@@ -651,6 +961,12 @@ public sealed class WebServer : IAsyncDisposable
     private async Task<IResult> Forget(HttpRequest request)
     {
         var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+        if (body?["key"] is JsonValue keyNode && keyNode.TryGetValue<int>(out var key))
+        {
+            var byKey = _host.UnifiedMemory.Forget(key);
+            return Results.Json(new { ok = true, removed = byKey }, Json);
+        }
+
         var openId = body?["openId"]?.GetValue<string>();
         if (string.IsNullOrWhiteSpace(openId))
         {
@@ -659,6 +975,27 @@ public sealed class WebServer : IAsyncDisposable
 
         var removed = _host.Identity.Forget(openId);
         return Results.Json(new { ok = true, removed }, Json);
+    }
+
+    private async Task<IResult> SetMemoryMerge(HttpRequest request)
+    {
+        var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+        if (body?["enabled"] is not JsonValue value || !value.TryGetValue<bool>(out var enabled))
+        {
+            return Results.BadRequest(new { error = "缺少 enabled" });
+        }
+
+        var settings = _host.Settings;
+        settings.CrossSourceMemory.Enabled = enabled;
+        _host.SaveSettings(settings);
+        var view = _host.UnifiedMemory;
+        return Results.Json(new
+        {
+            ok = true,
+            enabled = settings.CrossSourceMemory.Enabled,
+            active = view.Enabled,
+            otherAvailable = view.HasOther,
+        }, Json);
     }
 
     private async Task<IResult> Rollback(HttpRequest request)

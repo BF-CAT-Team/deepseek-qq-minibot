@@ -16,9 +16,19 @@ public static class WebPage
   body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
   header{display:flex;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
   header h1{font-size:16px;margin:0;font-weight:600}
+  .version-pill{display:inline-block;font-size:11px;font-weight:400;color:var(--dim);border:1px solid var(--line);border-radius:99px;padding:1px 7px;margin-left:4px;vertical-align:middle}
+  .version-pill:empty{display:none}
   .dot{width:9px;height:9px;border-radius:50%;background:var(--dim)}
   .dot.on{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
   #statusText{color:var(--dim);font-size:13px}
+  #statusText .warn-toggle{background:#3a2f18;color:var(--warn);border:1px solid #5a4520;border-radius:99px;padding:1px 8px;font-size:12px;cursor:pointer;margin-left:2px}
+  #statusText .warn-toggle:hover{filter:brightness(1.18)}
+  .warn-popover{position:fixed;top:56px;left:50%;transform:translateX(-50%);width:min(760px,calc(100% - 32px));max-height:min(60vh,480px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 18px 50px rgba(0,0,0,.55);z-index:60;padding:12px 14px}
+  .warn-popover[hidden]{display:none}
+  .warn-popover-head{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+  .warn-popover-head strong{font-size:13px;color:var(--warn)}
+  .warn-popover-head .ghost{padding:2px 10px;font-size:12px}
+  .warn-list{margin:0;padding-left:20px;font-size:12.5px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
   nav{display:flex;gap:6px;padding:10px 20px 0}
   nav button{background:transparent;border:1px solid var(--line);color:var(--dim);padding:7px 14px;border-radius:8px 8px 0 0;cursor:pointer;font-size:13px}
   nav button.active{color:var(--text);border-bottom-color:var(--panel);background:var(--panel)}
@@ -90,11 +100,20 @@ public static class WebPage
 <body>
 <header>
   <span class="dot" id="dot"></span>
-  <h1>聊天机器人</h1>
+  <h1>聊天机器人 <span id="appVersion" class="version-pill" title="程序版本"></span></h1>
   <span id="statusText">读取中…</span>
   <span style="flex:1"></span>
   <button class="ghost" onclick="loadStatus()">刷新</button>
 </header>
+<div id="configWarnings" class="warn-popover" role="dialog" aria-label="配置告警" hidden>
+  <div class="warn-popover-head">
+    <strong>配置告警</strong>
+    <span class="hint" id="configWarningsMeta" style="margin:0"></span>
+    <span style="flex:1"></span>
+    <button type="button" class="ghost" onclick="closeConfigWarnings()">关闭</button>
+  </div>
+  <ol class="warn-list" id="configWarningsList"></ol>
+</div>
 <nav>
   <button data-tab="connect" class="active">连接</button>
   <button data-tab="tuning">调参</button>
@@ -123,7 +142,7 @@ public static class WebPage
       </div>
     </div>
     <div class="card">
-      <h2>QQ 接入</h2>
+      <h2>消息连接</h2>
       <div class="statuspanel">
         <div class="statusline">
           <span class="dot" id="qqDot"></span>
@@ -133,15 +152,35 @@ public static class WebPage
         <div class="hint" id="qqSummary" style="margin:5px 0 0">正在读取连接状态…</div>
         <div class="statgrid" id="qqStats"></div>
       </div>
-      <label>适配器</label>
-      <select id="adapter"><option value="mock">Mock（本地模拟，无需凭据）</option><option value="qq">QQ 官方机器人</option></select>
-      <div class="row">
-        <div><label>AppID</label><input id="qqAppId"></div>
-        <div><label>AppSecret</label><input id="qqSecret" type="password" placeholder="留空表示不修改"></div>
+      <label>启用哪一条连接（同一时间只启动选中的一条，切换后需重启）</label>
+      <select id="adapter" onchange="updateConnectionFields()">
+        <option value="qq">官方 QQ 机器人</option>
+        <option value="snowluma">SnowLuma</option>
+        <option value="mock">Mock 本地模拟（仅开发试聊）</option>
+      </select>
+      <div id="qqFields">
+        <div class="row">
+          <div><label>AppID</label><input id="qqAppId"></div>
+          <div><label>AppSecret</label><input id="qqSecret" type="password" placeholder="留空表示不修改"></div>
+        </div>
+        <div class="hint" id="qqSecretHint"></div>
+        <div class="hint">接收模式由程序自动识别：收到 <code>GROUP_MESSAGE_CREATE</code> 即群主开启全量；收到 <code>GROUP_AT_MESSAGE_CREATE</code> 即仅 @。</div>
       </div>
-      <div class="hint" id="qqSecretHint"></div>
-      <div class="hint">接收模式由程序自动识别：收到 <code>GROUP_MESSAGE_CREATE</code> = 群主已开启「接收所有消息」（全量）；
-      收到 <code>GROUP_AT_MESSAGE_CREATE</code> = 仅 @。识别结果会显示在「本地试聊 → 当前会话」的「接收」列。</div>
+      <div id="snowFields" style="display:none">
+        <div class="row">
+          <div><label>SnowLuma WebSocket 地址（OneBot v11）</label><input id="snowWsUrl" placeholder="ws://127.0.0.1:3001/"></div>
+          <div><label>访问令牌</label><input id="snowToken" type="password" placeholder="留空表示不修改"></div>
+        </div>
+        <div class="hint" id="snowTokenHint"></div>
+        <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
+          <button class="ghost" onclick="testSnowLuma()">测试 SnowLuma 连接</button>
+          <span class="hint" id="snowTestHint" style="margin:0"></span>
+        </div>
+        <label>旧消息时限（秒，超过则不触发回复、不入记忆）</label>
+        <input id="snowMaxAge" type="number" min="1" max="3600" style="max-width:180px">
+        <div class="hint">只接收群聊。SnowLuma 的 OneBot WS 请把消息格式设为数组（array）；令牌只保存在本机配置中。</div>
+      </div>
+      <div class="hint" id="qqModeHint">机器人只会连接当前运行的这一条；未运行的连接不会在后台连接，也不会回退成 Mock。</div>
     </div>
     <div class="card">
       <h2>人设</h2>
@@ -157,6 +196,18 @@ public static class WebPage
 
   <section id="tab-tuning">
     <div class="card">
+      <h2>总结提示词（当前实际内容，只读）</h2>
+      <div class="hint" style="margin-top:0">
+        会话结束时追加给模型的最后一条总结指令。这里按当前开关、此刻的全局心情和专属记忆实时生成；
+        关闭的模块不会出现在指令里。完整请求结构（含前缀与历史占位）见下方「提示词框架」。
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+        <button class="ghost" onclick="loadSummaryPrompt()">刷新</button>
+        <span class="hint" id="summaryPromptMeta" style="margin:0"></span>
+      </div>
+      <div id="summaryPromptView" class="conv-body" style="max-height:360px;margin-top:8px">读取中…</div>
+    </div>
+    <div class="card">
       <h2>规则（可单独修改）</h2>
       <div class="hint" style="margin-top:0">
         这段文本就是每次请求最前面的「规则」块。占位符 <code>{名字}</code> / <code>{场景}</code> / <code>{字数}</code>
@@ -171,12 +222,84 @@ public static class WebPage
       </div>
     </div>
     <div class="card">
+      <h2>立场（独立判断）</h2>
+      <div class="hint" style="margin-top:0">
+        独立于「规则」的固定模块。可以选择内置版本或自己写；关闭后不进入提示词，也不参与总结。
+        保存后会像规则一样，在当前会话空闲时重建前缀（不用重启）。
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+        <input type="checkbox" id="stanceEnabled" onchange="onStanceToggle()"> 启用立场模块
+      </label>
+      <div id="stanceControls">
+        <label>版本</label>
+        <select id="stanceMode" onchange="onStanceModeChange()"></select>
+        <div class="hint" id="stanceDesc"></div>
+        <label>立场文本</label>
+        <textarea id="stanceText" rows="8" spellcheck="false" style="width:100%;background:#0d1116;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:8px 10px;font:inherit"></textarea>
+        <div class="hint" id="stanceEditHint"></div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+          <button class="primary" onclick="saveStance()">保存立场</button>
+          <button class="ghost" onclick="resetStance()">恢复默认立场</button>
+          <span class="hint" id="stanceHint" style="margin:0"></span>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>心情与专属记忆（跨群共享）</h2>
+      <div class="hint" style="margin-top:0">
+        所有群共用一份状态；只在每个会话开始时冻结进首轮提示词。专属记忆可以包含逐渐形成的个性与关系自述，但不能覆盖固定人设、立场和规则。关闭某个开关后，它不进入提示词、也不参与总结；已有状态保留。
+      </div>
+      <div class="row">
+        <div>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="moodEnabled"> 启用心情
+          </label>
+          <div class="hint" id="moodHint"></div>
+          <div style="margin-top:8px">当前：<b id="moodValue">—</b> <span class="hint" id="moodAt" style="margin:0"></span></div>
+          <div class="hint" id="moodGuidance"></div>
+          <button class="ghost" style="margin-top:8px" onclick="clearMind('mood')">重置为普通</button>
+        </div>
+        <div>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="selfMemoryEnabled"> 启用专属记忆
+          </label>
+          <div class="hint" id="selfMemoryHint"></div>
+          <label for="selfMemoryLimit" style="margin-top:10px">专属记忆上限（字）</label>
+          <input id="selfMemoryLimit" type="number" min="100" max="800" step="50" style="max-width:140px">
+          <div class="hint" id="selfMemoryLimitHint"></div>
+          <div class="hint" id="selfMemoryMeta" style="margin-top:8px"></div>
+          <button class="ghost" style="margin-top:8px" onclick="clearMind('self')">手动清空专属记忆</button>
+          <div class="hint">总结只能保持原样或改写，不能自动清空；只有在这里手动确认才会清空。</div>
+        </div>
+      </div>
+      <label>当前专属记忆（只读，由总结更新）</label>
+      <textarea id="selfMemoryView" rows="5" readonly style="width:100%;background:#0d1116;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:8px 10px;font:inherit"></textarea>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+        <button class="primary" onclick="saveMindSettings()">保存开关</button>
+        <span class="hint" id="mindHint" style="margin:0"></span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>工具（工具节）</h2>
+      <div class="hint" style="margin-top:0">
+        工具节只列出已启用的工具；全部关闭时整节不会出现在提示词中。模型需要时输出工具指令，由程序执行并把结果回传给模型；
+        工具指令和工具结果不会直接发给用户。联网搜索复用当前模型的 DeepSeek API Key，需要官方 Base URL 支持 Search API。
+        工具节属于冻结前缀，切换后当前会话会在下次空闲时重建。
+      </div>
+      <div id="toolSwitches" style="margin-top:10px"><div class="hint">读取中…</div></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+        <button class="primary" onclick="saveTools()">保存工具开关</button>
+        <span class="hint" id="toolHint" style="margin:0"></span>
+      </div>
+    </div>
+    <div class="card">
       <h2>提示词框架（结构示例，不读取真实会话）</h2>
-      <div class="hint" style="margin-top:0">这里只展示 prompt 的结构、当前规则/人设/字数上限；&lt;名字&gt;、&lt;时间&gt; 等是占位符。真实记忆和对话请看「本地试聊 → 当前会话」。</div>
+      <div class="hint" style="margin-top:0">这里只展示 prompt 的结构、当前规则/立场/人设/字数上限，以及已启用模块的状态占位；&lt;名字&gt;、&lt;时间&gt; 等是占位符。真实记忆和对话请看「本地试聊 → 当前会话」。</div>
       <div id="previewBody" style="margin-top:10px"><div class="hint">读取中…</div></div>
     </div>
     <div class="card">
       <h2>参数（改动「破坏缓存」项后会在下次空闲时自动重建会话）</h2>
+      <div class="hint" id="ocrStatus" style="margin-top:0"></div>
       <div id="params"></div>
     </div>
     <button class="primary" onclick="saveParams()">保存参数</button>
@@ -184,14 +307,23 @@ public static class WebPage
 
   <section id="tab-memory">
     <div class="card">
+      <h2>记忆范围</h2>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="mergeToggle" onchange="setMemoryMerge(this.checked)"> 合并两边同名人物和关联事件</label>
+        <span class="hint" id="mergeHint" style="margin:0"></span>
+      </div>
+      <div class="hint">默认开启且不逐人确认：同名人物直接当成同一人。新对话只写当前连接的原始库，合并只用于读取和展示。</div>
+    </div>
+    <div class="card">
       <h2>人物</h2>
-      <table><thead><tr><th>ID</th><th>名字</th><th>性格</th><th>评价</th><th>记忆</th><th>发言</th><th></th></tr></thead><tbody id="persons"></tbody></table>
+      <table><thead><tr><th>名字</th><th>性格</th><th>评价</th><th>记忆</th><th>发言</th><th></th></tr></thead><tbody id="persons"></tbody></table>
       <div id="personsPager"></div>
     </div>
     <div class="card">
       <h2>事件</h2>
       <div style="display:flex;gap:8px;margin-bottom:10px"><input id="eventQuery" placeholder="搜索详情…"><button class="ghost" onclick="searchEvents()">搜索</button></div>
-      <table><thead><tr><th>ID</th><th>时间</th><th>详情</th><th>状态</th><th>注入</th></tr></thead><tbody id="events"></tbody></table>
+      <table><thead><tr><th>时间</th><th>详情</th><th>类型</th><th>状态</th><th>注入</th><th></th></tr></thead><tbody id="events"></tbody></table>
+      <div class="hint">琐事按创建时间达到归档天数（默认 31 天）自动归档；重要事项不自动归档。已归档的琐事改为重要会立即恢复。</div>
       <div id="eventsPager"></div>
     </div>
     <div class="card">
@@ -214,6 +346,19 @@ public static class WebPage
       <h2>当前会话</h2>
       <div class="hint" style="margin:-4px 0 10px">点任意一行可以查看这个会话真正发给 API 的 messages（前缀区 + 历史 + 动态尾部）；会话结束/空闲后仍可查看上一次。</div>
       <table><thead><tr><th>会话</th><th>状态</th><th>接收</th><th>轮次</th><th>待回</th><th>最近活动</th><th>前缀哈希</th><th></th></tr></thead><tbody id="sessions"></tbody></table>
+    </div>
+    <div class="card">
+      <h2>最近联网搜索</h2>
+      <div class="hint" style="margin-top:0">
+        每次模型触发联网搜索后，这里按列表显示查询词、结果条数、Token 消耗、耗时和状态。
+        点「查看」可以看到完整过程：模型工具指令 → Search API 原始结果 → 独立总结子对话 → 写入主对话尾部的【联网搜索】摘要 → 最终回复。
+        未调用搜索的轮次可在会话详情的「工具调用记录」里看到；旧版本的历史记录没有子对话与 Token 明细。
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin:8px 0">
+        <button class="ghost" onclick="loadRecentToolCalls()">刷新</button>
+        <span class="hint" id="toolCallsMeta" style="margin:0"></span>
+      </div>
+      <div id="recentToolCalls"><div class="hint">读取中…</div></div>
     </div>
   </section>
 
@@ -305,9 +450,19 @@ public static class WebPage
     <div id="sessionBody"></div>
   </div>
 </div>
+<div class="modal" id="toolModal" onclick="if(event.target===this)closeToolDetail()">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2 id="toolModalTitle">联网搜索详情</h2>
+      <span style="flex:1"></span>
+      <button class="ghost" onclick="closeToolDetail()">关闭</button>
+    </div>
+    <div id="toolModalBody"></div>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 <script>
-let cfg = null, params = [];
+let cfg = null, params = [], statusWarnings = [], warningsOpen = false;
 
 function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2200);}
 function api(path, opts){return fetch(path, opts).then(async r=>{const t=await r.text();let j=null;try{j=JSON.parse(t)}catch{} if(!r.ok) throw new Error((j&&j.error)||t);return j;});}
@@ -317,10 +472,10 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('section').forEach(x=>x.classList.remove('active'));
   b.classList.add('active');
   document.getElementById('tab-'+b.dataset.tab).classList.add('active');
-  if(b.dataset.tab==='memory'){loadPersons();loadEvents();}
-  if(b.dataset.tab==='tuning'){loadParams();loadPromptFramework();loadRules();}
+  if(b.dataset.tab==='memory'){loadMergeState();loadPersons();loadEvents();}
+  if(b.dataset.tab==='tuning'){loadParams();loadPromptFramework();loadSummaryPrompt();loadRules();loadStance();loadMind();}
   if(b.dataset.tab==='connect')loadStatus();
-  if(b.dataset.tab==='sim'){loadStatus();}
+  if(b.dataset.tab==='sim'){loadStatus();loadRecentToolCalls();}
   if(b.dataset.tab==='sticker'){loadStickers();loadStickerSettings();loadStickerLog();}
 });
 
@@ -347,7 +502,7 @@ function adapterDot(state){
 function renderQqStatus(s){
   const a = s.adapterStatus || {};
   document.getElementById('qqDot').className = adapterDot(a.state);
-  const mode = s.adapter==='qq' ? 'QQ 官方机器人' : s.adapter==='mock' ? 'Mock 本地模拟' : (s.adapter||'—');
+  const mode = s.adapter==='qq' ? '官方 QQ 机器人' : s.adapter==='snowluma' ? 'SnowLuma' : s.adapter==='mock' ? 'Mock 本地模拟' : (s.adapter||'—');
   document.getElementById('qqModeTag').textContent = mode;
   document.getElementById('qqStateText').textContent =
     a.state==='online' ? '连接正常' :
@@ -369,7 +524,7 @@ function renderQqStatus(s){
     ['收 / 发', `${fmtNum(a.inboundCount)} / ${fmtNum(a.outboundCount)}`],
     ['心跳 ack', fmtTime(a.lastHeartbeatAt)],
     ['重连次数', fmtNum(a.reconnects)],
-    ['能力', a.receivesAllGroupMessages ? '可收全群消息' : '仅 @ 消息'],
+    ['能力', a.receivesAllGroupMessages ? '可旁听全群消息' : '仅已确认 @ 的消息'],
   ];
   if(a.sessionId) items.push(['网关 session', a.sessionId]);
   if(a.gatewayUrl) items.push(['网关地址', a.gatewayUrl]);
@@ -415,15 +570,77 @@ function renderSessions(s){
   if(!chats.length) tb.innerHTML='<tr><td colspan="8" style="color:var(--dim)">还没有会话。发一句话触发一次回复，这里就会出现"进行中的会话"。</td></tr>';
 }
 
+function renderConfigWarnings(){
+  const panel = document.getElementById('configWarnings');
+  if(!panel) return;
+  const btn = document.querySelector('#statusText .warn-toggle');
+  if(btn){
+    btn.setAttribute('aria-expanded', warningsOpen ? 'true' : 'false');
+    btn.title = warningsOpen ? '点击收起配置告警' : '点击查看配置告警详情';
+  }
+  if(!statusWarnings.length){
+    panel.hidden = true;
+    warningsOpen = false;
+    return;
+  }
+  const list = document.getElementById('configWarningsList');
+  const meta = document.getElementById('configWarningsMeta');
+  list.innerHTML = statusWarnings.map(x=>`<li>${esc(x)}</li>`).join('');
+  meta.textContent = `共 ${statusWarnings.length} 条 · 参数校验/合并时的提示`;
+  panel.hidden = !warningsOpen;
+}
+
+function toggleConfigWarnings(){
+  if(!statusWarnings.length) return;
+  warningsOpen = !warningsOpen;
+  renderConfigWarnings();
+}
+
+function closeConfigWarnings(){
+  warningsOpen = false;
+  renderConfigWarnings();
+}
+
+document.addEventListener('click', e=>{
+  if(!warningsOpen) return;
+  const panel = document.getElementById('configWarnings');
+  const btn = document.querySelector('#statusText .warn-toggle');
+  if(panel && !panel.contains(e.target) && !(btn && btn.contains(e.target))) closeConfigWarnings();
+});
+
+document.addEventListener('keydown', e=>{
+  if(e.key==='Escape' && warningsOpen) closeConfigWarnings();
+});
+
 async function loadStatus(){
   try{
     const s = await api('/api/status');
+    const verEl = document.getElementById('appVersion');
+    if(verEl && s.version) verEl.textContent = 'v' + s.version;
     const a = s.adapterStatus || {};
     document.getElementById('dot').className = adapterDot(a.state);
-    let text = `${s.adapter==='qq'?'QQ 官方':s.adapter==='mock'?'Mock 模拟':s.adapter} · ${s.persons} 人 / ${s.events} 事件 · ${s.stickers||0} 张表情包 · 今日 ${s.todayTokens} token`;
-    if(s.adapter==='qq' && !a.online) text += ' · QQ 未连接';
-    if(s.warnings && s.warnings.length) text += ' · ' + s.warnings.length + ' 条配置告警';
-    document.getElementById('statusText').textContent = text;
+    let text = `${s.adapter==='qq'?'官方 QQ':s.adapter==='snowluma'?'SnowLuma':s.adapter==='mock'?'Mock 模拟':s.adapter} · ${s.persons} 人 / ${s.events} 事件 · ${s.stickers||0} 张表情包 · 今日 ${s.todayTokens} token`;
+    if(s.adapter!=='mock' && !a.online) text += ' · 未连接';
+    if(s.connection?.pendingRestart) text += ' · 已切换，待重启';
+    const statusEl = document.getElementById('statusText');
+    statusEl.textContent = text;
+    statusWarnings = Array.isArray(s.warnings) ? s.warnings.map(x=>String(x)) : [];
+    if(statusWarnings.length){
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'warn-toggle';
+      btn.textContent = statusWarnings.length + ' 条配置告警';
+      btn.addEventListener('click', ev=>{ ev.stopPropagation(); toggleConfigWarnings(); });
+      statusEl.append(document.createTextNode(' · '));
+      statusEl.append(btn);
+    } else {
+      warningsOpen = false;
+    }
+    renderConfigWarnings();
+    const ocrHint = document.getElementById('ocrStatus');
+    if(ocrHint && s.ocr){
+      ocrHint.textContent = `图片 OCR 引擎：${s.ocr.name} · ${s.ocr.status} · ${s.ocr.enabled ? '已开启' : '功能默认关闭（可在下方「图片 OCR」分组开启）'}`;
+    }
     renderQqStatus(s);
     renderSessions(s);
   }catch(e){toast('状态读取失败：'+e.message);}
@@ -440,6 +657,54 @@ async function testConn(){
   }catch(e){ hint.textContent='失败：'+e.message; }
 }
 
+async function testSnowLuma(){
+  const hint=document.getElementById('snowTestHint');
+  hint.textContent='正在连接并登录…';
+  try{
+    const r=await api('/api/test/snowluma',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      wsUrl:document.getElementById('snowWsUrl').value.trim(),
+      accessToken:document.getElementById('snowToken').value
+    })});
+    hint.textContent=r.ok ? ('连通 OK · '+(r.message||'')) : ('失败：'+(r.error||'未知错误'));
+    hint.style.color=r.ok?'var(--ok)':'var(--err)';
+  }catch(e){hint.textContent='失败：'+e.message;hint.style.color='var(--err)';}
+}
+
+function updateConnectionFields(){
+  const chosen=document.getElementById('adapter').value;
+  document.getElementById('qqFields').style.display=chosen==='qq'?'':'none';
+  document.getElementById('snowFields').style.display=chosen==='snowluma'?'':'none';
+  document.getElementById('qqModeHint').textContent = chosen==='snowluma'
+    ? '保存后只启动 SnowLuma；官方 QQ 网关不会连接。若之前运行的是官方 QQ，需要重启。'
+    : chosen==='qq' ? '保存后只启动官方 QQ；SnowLuma 不会连接。若之前运行的是 SnowLuma，需要重启。'
+    : 'Mock 只用于本地试聊，使用独立目录，不会写入官方或 SnowLuma 的真实记忆库。';
+}
+
+async function loadMergeState(){
+  try{
+    const s=await api('/api/status');
+    document.getElementById('mergeToggle').checked=!!s.connection?.mergedEnabled;
+    const hint=document.getElementById('mergeHint');
+    if(s.connection?.mergedEnabled && !s.connection?.otherAvailable){
+      hint.textContent='已开启；另一边的记忆库尚不可用或还没有数据，当前只显示本连接。';
+    }else if(s.connection?.mergedActive){
+      hint.textContent='已开启：同名人物和关联事件已合成一份显示。';
+    }else{
+      hint.textContent='已关闭：只显示当前连接自己的记忆。';
+    }
+  }catch(e){document.getElementById('mergeHint').textContent='读取失败：'+e.message;}
+}
+
+async function setMemoryMerge(enabled){
+  try{
+    const r=await api('/api/memory/merge',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});
+    toast(r.enabled ? '已开启合并；当前会话下次空闲后重建' : '已关闭合并；当前会话下次空闲后重建');
+    await loadMergeState(); await loadStatus(); await loadPersons(); await loadEvents();
+  }catch(e){
+    toast('保存失败：'+e.message); await loadMergeState();
+  }
+}
+
 async function loadConfig(){
   cfg = await api('/api/config');
   document.getElementById('llmKeyHint').textContent = cfg.llm.apiKeySet ? '已设置（留空不修改）' : '未设置';
@@ -447,10 +712,14 @@ async function loadConfig(){
   document.getElementById('model').value = cfg.parameters?.model || 'deepseek-chat';
   document.getElementById('llmTimeout').value = cfg.llm.timeoutSeconds;
   document.getElementById('llmMaxOut').value = cfg.llm.maxOutputTokens;
-  document.getElementById('adapter').value = cfg.qq.adapter;
+  document.getElementById('adapter').value = cfg.connection?.type || cfg.qq.adapter || 'qq';
   document.getElementById('qqAppId').value = cfg.qq.appId||'';
   document.getElementById('qqSecretHint').textContent =
     `AppID：${cfg.qq.appId?'已填':'未填'} · AppSecret：${cfg.qq.secretSet?'已设置（留空不修改）':'未设置'}`;
+  document.getElementById('snowWsUrl').value = cfg.snowLuma?.wsUrl||'';
+  document.getElementById('snowMaxAge').value = cfg.snowLuma?.maxEventAgeSeconds||120;
+  document.getElementById('snowTokenHint').textContent = cfg.snowLuma?.accessTokenSet ? '访问令牌已设置（留空不修改）' : '访问令牌未设置';
+  updateConnectionFields();
   document.getElementById('botName').value = cfg.persona.botName||'';
   document.getElementById('persona').value = cfg.persona.persona||'';
   document.getElementById('preset').value = cfg.preset||'balanced';
@@ -464,10 +733,18 @@ async function saveConfig(){
   body.llm.baseUrl = document.getElementById('llmBase').value;
   body.llm.timeoutSeconds = +document.getElementById('llmTimeout').value;
   body.llm.maxOutputTokens = +document.getElementById('llmMaxOut').value;
-  body.qq.adapter = document.getElementById('adapter').value;
+  const chosen = document.getElementById('adapter').value;
+  body.connection = body.connection || {};
+  body.connection.type = chosen;
+  body.qq.adapter = chosen === 'qq' ? 'qq' : 'mock';
   body.qq.appId = document.getElementById('qqAppId').value;
   const secret = document.getElementById('qqSecret').value;
   if(secret) body.qq.secret = secret;
+  body.snowLuma = body.snowLuma || {};
+  body.snowLuma.wsUrl = document.getElementById('snowWsUrl').value.trim();
+  body.snowLuma.maxEventAgeSeconds = Math.max(1, +document.getElementById('snowMaxAge').value || 120);
+  const snowToken = document.getElementById('snowToken').value;
+  if(snowToken) body.snowLuma.accessToken = snowToken;
   body.persona.botName = document.getElementById('botName').value;
   body.persona.persona = document.getElementById('persona').value;
   body.preset = document.getElementById('preset').value;
@@ -476,18 +753,49 @@ async function saveConfig(){
   try{
     const r = await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     document.getElementById('saveHint').textContent = '已保存' + ((r.warnings&&r.warnings.length)?('；告警：'+r.warnings.join('；')):'');
-    document.getElementById('llmKey').value='';document.getElementById('qqSecret').value='';
+    document.getElementById('llmKey').value='';document.getElementById('qqSecret').value='';document.getElementById('snowToken').value='';
     await loadConfig();
     await loadStatus();
     await loadPromptFramework();
   }catch(e){toast('保存失败：'+e.message);}
 }
 
+function toolLabel(name){
+  const labels={
+    web_search_enabled:'联网搜索',
+    web_search_max_calls_per_turn:'每次回复最多搜索次数',
+    web_search_max_calls_per_session:'每个会话最多搜索次数',
+    web_search_max_results:'搜索结果条数',
+    web_search_date_words:'搜索词日期替换词',
+    web_search_summary_max_chars:'总结最大字数'
+  };
+  return labels[name]||name;
+}
+function renderToolSwitches(list){
+  const box=document.getElementById('toolSwitches');
+  if(!box) return;
+  const tools=list.filter(p=>p.category==='工具');
+  if(!tools.length){box.innerHTML='<div class="hint">暂无可用工具</div>';return;}
+  const bools=[], nums=[];
+  tools.forEach(t=>{
+    if(t.type==='bool'){
+      bools.push(`<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" data-tool-param="${esc(t.name)}" data-tool-type="bool" ${t.value?'checked':''}> ${esc(toolLabel(t.name))}</label><div class="hint" style="margin:4px 0 10px">${esc(t.description)}${t.breaksCache?'（切换会让当前会话在空闲后重建）':''}</div>`);
+    } else if(t.type==='int'){
+      nums.push(`<div style="min-width:220px"><label>${esc(toolLabel(t.name))}</label><input type="number" step="1" min="${t.min??''}" max="${t.max??''}" data-tool-param="${esc(t.name)}" data-tool-type="int" value="${esc(t.value)}"><div class="hint">${esc(t.description)}${t.min!=null?`（${t.min}–${t.max}）`:''}</div></div>`);
+    } else if(t.type==='list'){
+      nums.push(`<div style="min-width:260px"><label>${esc(toolLabel(t.name))}</label><input data-tool-param="${esc(t.name)}" data-tool-type="list" value="${esc((t.value||[]).join(','))}"><div class="hint">${esc(t.description)}</div></div>`);
+    } else {
+      nums.push(`<div style="min-width:220px"><label>${esc(toolLabel(t.name))}</label><input data-tool-param="${esc(t.name)}" data-tool-type="string" value="${esc(t.value)}"><div class="hint">${esc(t.description)}</div></div>`);
+    }
+  });
+  box.innerHTML=bools.join('')+(nums.length?`<div class="row" style="margin-top:4px">${nums.join('')}</div>`:'');
+}
 async function loadParams(){
   params = await api('/api/params');
+  renderToolSwitches(params);
   const box=document.getElementById('params'); box.innerHTML='';
   const groups={};
-  params.forEach(p=>{(groups[p.category]=groups[p.category]||[]).push(p)});
+  params.forEach(p=>{if(p.category==='工具')return;(groups[p.category]=groups[p.category]||[]).push(p)});
   for(const [cat,list] of Object.entries(groups)){
     let html=`<h3 style="font-size:13px;color:var(--accent);margin:16px 0 6px">${cat}</h3><div class="row">`;
     list.forEach(p=>{
@@ -523,6 +831,43 @@ async function saveParams(){
     await loadParams();
     await loadPromptFramework();
   }catch(e){toast('保存失败：'+e.message);}
+}
+
+async function saveTools(){
+  const values={};
+  document.querySelectorAll('#toolSwitches [data-tool-param]').forEach(el=>{
+    const type=el.dataset.toolType;
+    values[el.dataset.toolParam]=type==='bool'?el.checked
+      :(type==='int'?Number(el.value)
+        :(type==='list'?el.value.split(/[,，;；]/).map(s=>s.trim()).filter(Boolean):el.value));
+  });
+  try{
+    const r=await api('/api/params',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});
+    toast('工具开关已保存' + ((r.warnings&&r.warnings.length)?('，'+r.warnings.length+' 条告警'):''));
+    await loadParams();
+    await loadPromptFramework();
+    const hint=document.getElementById('toolHint');
+    const anyEnabled=params.filter(p=>p.category==='工具'&&p.type==='bool').some(p=>values[p.name]===true);
+    if(hint) hint.textContent = anyEnabled
+      ? '工具节已启用；当前会话会在空闲后重建。'
+      : '所有工具均已关闭，提示词中不会显示工具节。';
+  }catch(e){toast('保存失败：'+e.message);}
+}
+
+// ---------------------------------------------------------------- 总结提示词（只读，实际内容）
+async function loadSummaryPrompt(){
+  const box=document.getElementById('summaryPromptView');
+  const meta=document.getElementById('summaryPromptMeta');
+  if(!box) return;
+  box.textContent='生成中…';
+  try{
+    const r=await api('/api/summary-prompt');
+    box.textContent=r.instruction||'';
+    meta.textContent=`心情：${r.moodEnabled?'开':'关'} · 专属记忆：${r.selfMemoryEnabled?'开':'关'} · 按当前状态实时生成`;
+  }catch(e){
+    box.textContent='读取失败：'+e.message;
+    meta.textContent='';
+  }
 }
 
 // ---------------------------------------------------------------- 提示词框架（调参用）
@@ -622,6 +967,176 @@ async function resetRules(){
   }
 }
 
+// ---------------------------------------------------------------- 立场模块
+let stanceState=null;
+
+async function loadStance(){
+  const sel=document.getElementById('stanceMode');
+  const hint=document.getElementById('stanceHint');
+  try{
+    stanceState=await api('/api/stance');
+    sel.innerHTML='';
+    (stanceState.presets||[]).forEach(p=>{
+      const opt=document.createElement('option');
+      opt.value=p.id; opt.textContent=p.name+' — '+p.description;
+      sel.appendChild(opt);
+    });
+    const custom=document.createElement('option');
+    custom.value='custom'; custom.textContent='自定义 — 自己写立场文本';
+    sel.appendChild(custom);
+    sel.value=stanceState.mode||'balanced';
+    if(!sel.value) sel.value='balanced';
+    document.getElementById('stanceEnabled').checked=!!stanceState.enabled;
+    renderStance();
+  }catch(e){
+    hint.textContent='读取失败：'+e.message;
+  }
+}
+
+function renderStance(){
+  if(!stanceState) return;
+  const enabled=document.getElementById('stanceEnabled').checked;
+  const mode=document.getElementById('stanceMode').value||'balanced';
+  const ta=document.getElementById('stanceText');
+  const preset=(stanceState.presets||[]).find(p=>p.id===mode);
+  stanceState.enabled=enabled; stanceState.mode=mode;
+  document.getElementById('stanceMode').disabled=!enabled;
+  ta.readOnly = !(enabled && mode==='custom');
+  if(mode==='custom'){
+    ta.value=stanceState.customText||'';
+    document.getElementById('stanceDesc').textContent='自定义文本会原样进入提示词；不要写与基本安全底线冲突的内容。';
+    document.getElementById('stanceEditHint').textContent='当前为自定义，可直接编辑。';
+  }else{
+    ta.value=preset?(preset.text||''):'';
+    document.getElementById('stanceDesc').textContent=preset?preset.description:'';
+    document.getElementById('stanceEditHint').textContent='内置版本只读；要修改请选择“自定义”。';
+  }
+  document.getElementById('stanceHint').textContent = enabled ? '' : '已停用：不进入提示词，也不参与总结。';
+}
+
+function onStanceToggle(){
+  if(!stanceState) return;
+  if(stanceState.mode==='custom'){
+    stanceState.customText=document.getElementById('stanceText').value;
+  }
+  renderStance();
+}
+
+function onStanceModeChange(){
+  if(!stanceState) return;
+  if(stanceState.mode==='custom'){
+    stanceState.customText=document.getElementById('stanceText').value;
+  }
+  stanceState.mode=document.getElementById('stanceMode').value;
+  renderStance();
+}
+
+async function saveStance(){
+  if(!stanceState) return;
+  const enabled=document.getElementById('stanceEnabled').checked;
+  const mode=document.getElementById('stanceMode').value;
+  if(stanceState.mode==='custom') stanceState.customText=document.getElementById('stanceText').value;
+  const custom=stanceState.customText||'';
+  if(enabled && mode==='custom' && !custom.trim()){toast('自定义立场不能为空');return;}
+  const hint=document.getElementById('stanceHint');
+  hint.textContent='保存中…';
+  try{
+    const r=await api('/api/stance',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({enabled,mode,customText:custom})
+    });
+    stanceState=r.stance;
+    document.getElementById('stanceEnabled').checked=!!stanceState.enabled;
+    document.getElementById('stanceMode').value=stanceState.mode||'balanced';
+    renderStance();
+    hint.textContent=stanceState.enabled?'已保存；当前会话空闲后重建':'已保存：当前停用';
+    toast('立场已保存');
+    await loadPromptFramework(); await loadConfig();
+  }catch(e){hint.textContent='保存失败：'+e.message;}
+}
+
+async function resetStance(){
+  if(!confirm('恢复默认立场（平衡）并启用？自定义文本会被清空。')) return;
+  try{
+    await api('/api/stance',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({enabled:true,mode:'balanced',customText:''})
+    });
+    await loadStance();
+    toast('已恢复默认立场');
+    await loadPromptFramework(); await loadConfig();
+  }catch(e){toast('恢复失败：'+e.message);}
+}
+
+// ---------------------------------------------------------------- 全局心情 / 专属记忆
+let mindState=null;
+
+async function loadMind(){
+  try{
+    renderMind(await api('/api/mind'));
+  }catch(e){
+    document.getElementById('mindHint').textContent='读取失败：'+e.message;
+  }
+}
+
+function renderMind(r){
+  mindState=r;
+  document.getElementById('moodEnabled').checked=!!r.moodEnabled;
+  document.getElementById('selfMemoryEnabled').checked=!!r.selfMemoryEnabled;
+  document.getElementById('moodHint').textContent = r.moodEnabled
+    ? '已启用：会话开始时读取快照，总结时更新。'
+    : '已停用：保留原值；不进入提示词，也不参与总结。';
+  document.getElementById('selfMemoryHint').textContent = r.selfMemoryEnabled
+    ? '已启用：由总结整段改写，最多 '+r.selfMemoryLimit+' 字。'
+    : '已停用：保留原值；不进入提示词，也不参与总结。';
+  document.getElementById('moodValue').textContent = r.mood==='普通' ? '普通' : `${r.mood}（${r.intensity}）`;
+  document.getElementById('moodAt').textContent = r.moodAt ? '记录于 '+fmtTime(r.moodAt) : '';
+  document.getElementById('moodGuidance').textContent = r.moodGuidance||'';
+  const text=r.selfMemory||'';
+  document.getElementById('selfMemoryLimit').value=r.selfMemoryLimit;
+  document.getElementById('selfMemoryLimitHint').textContent =
+    '范围 100–800 字，默认 300；调小时不会自动截断已有内容。' +
+    (text.length>r.selfMemoryLimit ? ` 当前已有 ${text.length} 字超过上限，下一次总结可改写；继续超长会保留旧版。` : '');
+  document.getElementById('selfMemoryView').value = text || '（暂无，首次总结后生成）';
+  document.getElementById('selfMemoryMeta').textContent =
+    `${text.length}/${r.selfMemoryLimit} 字` + (r.selfMemoryUpdatedAt ? ' · 更新于 '+fmtTime(r.selfMemoryUpdatedAt) : ' · 尚未生成');
+}
+
+async function saveMindSettings(){
+  const hint=document.getElementById('mindHint');
+  hint.textContent='保存中…';
+  try{
+    const r=await api('/api/mind/settings',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        moodEnabled:document.getElementById('moodEnabled').checked,
+        selfMemoryEnabled:document.getElementById('selfMemoryEnabled').checked,
+        selfMemoryLimit:Number(document.getElementById('selfMemoryLimit').value)
+      })
+    });
+    renderMind(r.mind);
+    hint.textContent='已保存；当前会话空闲后重建';
+    toast('心情与专属记忆开关已保存');
+    await loadPromptFramework();
+    await loadSummaryPrompt();
+  }catch(e){hint.textContent='保存失败：'+e.message;}
+}
+
+async function clearMind(target){
+  const ask=target==='mood' ? '把全局心情重置为普通？' : '清空全局专属记忆？';
+  if(!confirm(ask)) return;
+  try{
+    const r=await api('/api/mind/clear',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({target})
+    });
+    renderMind(r.mind);
+    toast(target==='mood'?'已重置为普通':'已清空专属记忆');
+    await loadPromptFramework();
+    await loadSummaryPrompt();
+  }catch(e){toast('操作失败：'+e.message);}
+}
+
 // ---------------------------------------------------------------- 分页（人物 / 事件 / 表情包命中）
 const PAGE_SIZE_OPTIONS=[10,20,50,100];
 const paged={persons:{page:1,size:20,total:0},events:{page:1,size:20,total:0},sticker:{page:1,size:20,total:0}};
@@ -681,10 +1196,10 @@ async function loadPersons(){
   st.page=r.page; st.total=r.total;
   const tb=document.getElementById('persons'); tb.innerHTML='';
   (r.items||[]).forEach(p=>{
-    tb.innerHTML+=`<tr><td><code>P${String(p.personId).padStart(3,'0')}</code></td><td>${esc(p.name)||'—'}</td><td>${esc(p.personality)||'—'}</td><td>${esc(p.evaluation)||'—'}</td><td>${esc(p.memoryText)||'—'}</td><td>${p.msgCount}</td>
-    <td><button class="ghost" style="padding:2px 8px" onclick="forget('${p.openId}')">忘记</button></td></tr>`;
+    tb.innerHTML+=`<tr><td>${esc(p.name)||'—'}</td><td>${esc(p.personality)||'—'}</td><td>${esc(p.evaluation)||'—'}</td><td>${esc(p.memoryText)||'—'}</td><td>${p.msgCount}</td>
+    <td><button class="ghost" style="padding:2px 8px" onclick="forget(${p.key})">忘记</button></td></tr>`;
   });
-  if(!(r.items||[]).length) tb.innerHTML='<tr><td colspan="7" style="color:var(--dim)">还没有人物记忆</td></tr>';
+  if(!(r.items||[]).length) tb.innerHTML='<tr><td colspan="6" style="color:var(--dim)">还没有人物记忆</td></tr>';
   renderPager('persons','personsPager');
 }
 
@@ -695,18 +1210,35 @@ async function loadEvents(){
   st.page=r.page; st.total=r.total;
   const tb=document.getElementById('events'); tb.innerHTML='';
   (r.items||[]).forEach(e=>{
-    tb.innerHTML+=`<tr><td><code>E${String(e.eventId).padStart(3,'0')}</code></td><td>${esc(e.timeText)||'—'}</td><td>${esc(e.detail)}</td><td>${e.status}</td><td>${e.injectedCount}</td></tr>`;
+    const important=e.kind==='important';
+    const action=important
+      ? `<button class="ghost" style="padding:2px 8px" onclick="setEventKind(${e.id},'${e.source}','trivia')">设为琐事</button>`
+      : `<button class="ghost" style="padding:2px 8px" onclick="setEventKind(${e.id},'${e.source}','important')">${e.status==='archived'?'恢复并设为重要':'设为重要'}</button>`;
+    tb.innerHTML+=`<tr><td>${esc(e.timeText)||'—'}</td><td>${esc(e.detail)}</td><td><span class="tag ${important?'ok':''}">${important?'重要':'琐事'}</span></td><td>${e.status}</td><td>${e.injectedCount}</td><td>${action}</td></tr>`;
   });
-  if(!(r.items||[]).length) tb.innerHTML='<tr><td colspan="5" style="color:var(--dim)">没有事件</td></tr>';
+  if(!(r.items||[]).length) tb.innerHTML='<tr><td colspan="6" style="color:var(--dim)">没有事件</td></tr>';
   renderPager('events','eventsPager');
 }
 
 function searchEvents(){paged.events.page=1;loadEvents();}
 
-async function forget(openId){
-  if(!confirm('删除这个人的全部记忆？')) return;
-  await api('/api/memory/forget',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({openId})});
-  loadPersons();
+async function setEventKind(id,source,kind){
+  const label=kind==='important'?'重要（不自动归档）':'琐事（按归档天数到期处理）';
+  if(!confirm(`确定把这条事件设为${label}？`)) return;
+  try{
+    await api('/api/events/kind',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,source,kind})});
+    toast(kind==='important'?'已设为重要':'已设为琐事');
+    await loadEvents(); await loadStatus();
+  }catch(e){toast('修改失败：'+e.message);}
+}
+
+async function forget(key){
+  if(!confirm('删除这个人的全部记忆？开启合并时会同时删除两边同名档案和关联。')) return;
+  try{
+    await api('/api/memory/forget',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key})});
+    toast('已删除');
+  }catch(e){toast('删除失败：'+e.message);}
+  loadPersons(); loadEvents(); loadStatus();
 }
 
 async function rollback(){
@@ -719,6 +1251,7 @@ async function rollback(){
 
 // ---------------------------------------------------------------- 会话详情（API 侧 messages）
 let openSessionId = null;
+const toolRowCache = new Map();
 
 const ROLE_TEXT = {system:'system · 前缀区', user:'user', assistant:'assistant'};
 const TURN_KIND_TEXT = {history:'历史', dynamic_tail:'动态尾部', ambient:'旁听群聊', summary_prompt:'总结指令'};
@@ -776,8 +1309,16 @@ function renderSession(v){
   <div class="meta">
     <span><b>前缀</b> ≈${fmtNum(v.prefixTokens)} token</span>
     <span><b>前缀哈希</b> <code>${esc(v.prefixHash||'—')}</code></span>
+    <span><b>工具节</b> ${v.hasToolSection ? '<span class="tag ok">已包含</span>' : '<span class="tag">未包含</span>'}</span>
     <span><b>累计用量</b> in ${fmtNum(v.tokenIn)} · cached ${fmtNum(v.tokenCached)} · out ${fmtNum(v.tokenOut)}</span>
   </div>`;
+
+  if(v.liveSessionId && v.liveSessionId!==v.sessionId){
+    html += `<div class="hint" style="margin-bottom:10px;color:var(--warn)">
+      当前聊天有更新的会话：<button class="ghost" style="padding:2px 8px" onclick="openSession('${esc(v.liveSessionId)}')">打开最新会话 · ${esc(short(v.liveSessionId))}</button>
+      本窗口正在查看旧会话 ${esc(short(v.sessionId))}；旧会话的冻结前缀不会随着之后的工具开关变化。
+    </div>`;
+  }
 
   html += `<details class="conv" open>
     <summary class="conv-head"><span class="role system">system</span>
@@ -801,6 +1342,31 @@ function renderSession(v){
   });
   if(!(v.turns||[]).length){
     html += '<div class="hint">这个会话还没有成功发出过请求，所以只有前缀，没有对话历史。</div>';
+  }
+
+  const toolCalls = v.toolCalls || [];
+  html += `<h3 style="font-size:13px;color:var(--accent);margin:18px 0 6px">工具调用记录</h3>`;
+  if(toolCalls.length){
+    toolCalls.forEach(r=>toolRowCache.set(r.id,r));
+    html += '<table><thead><tr><th>时间</th><th>状态</th><th>查询词 / 说明</th><th>Token（入/出）</th><th></th></tr></thead><tbody>';
+    toolCalls.forEach(r=>{
+      const st=TOOL_STATUS_TEXT[r.status]||[r.status||'未知',''];
+      const label=r.status==='not_called'?'模型没有调用工具'
+        :(r.status==='invalid'?'工具格式错误'
+          :`${r.attempt>1?'第'+r.attempt+'次 · ':''}${esc(r.query||r.command||'—')}`);
+      const u=toolUsageSummary(r);
+      html += `<tr class="clickable" onclick="openToolDetail(${r.id})">
+        <td>${fmtUnix(r.createdAt)}</td>
+        <td><span class="tag ${st[1]}">${esc(st[0])}</span></td>
+        <td>${label}</td>
+        <td>${u?`入 ${fmtNum(u.prompt)} / 出 ${fmtNum(u.completion)}`:'—'}</td>
+        <td><button class="ghost" style="padding:2px 8px">查看</button></td></tr>`;
+    });
+    html += '</tbody></table>';
+  } else if(!v.hasToolSection){
+    html += '<div class="hint">这个会话的冻结前缀里没有【工具集】：它是在开启联网搜索之前创建的，或当前会话未启用工具。</div>';
+  } else {
+    html += '<div class="hint">本会话没有工具调用记录（可能是模型每一轮都没有选择联网，或这个历史会话发生在工具记录功能上线之前）。</div>';
   }
 
   if(v.summary){
@@ -829,6 +1395,223 @@ function renderSession(v){
   }
 
   document.getElementById('sessionBody').innerHTML = html;
+}
+
+const TOOL_STATUS_TEXT = {
+  success: ['联网搜索成功', 'ok'],
+  empty: ['联网搜索无结果', 'warn'],
+  failed: ['联网搜索失败', 'err'],
+  summary_failed: ['摘要总结失败', 'err'],
+  limit_exceeded: ['达到搜索次数上限', 'err'],
+  not_called: ['本轮未调用工具', ''],
+  invalid: ['工具格式错误', 'err']
+};
+
+function safeHttpUrl(value){
+  if(!value) return '';
+  try{
+    const u=new URL(value);
+    return (u.protocol==='http:'||u.protocol==='https:') ? value : '';
+  }catch(e){return '';}
+}
+
+function parseToolResults(json){
+  try{
+    const rows=JSON.parse(json||'[]');
+    return Array.isArray(rows)?rows:[];
+  }catch(e){return [];}
+}
+
+function parseToolUsage(r){
+  if(!r||!r.usageJson) return null;
+  try{
+    const u=JSON.parse(r.usageJson);
+    return (u&&typeof u==='object')?u:null;
+  }catch(e){return null;}
+}
+
+function toolUsageSummary(r){
+  const u=parseToolUsage(r);
+  if(!u) return null;
+  const stages=[u.decision,u.summary,u.final].filter(Boolean);
+  if(!stages.length) return null;
+  const prompt=stages.reduce((n,x)=>n+(x.promptTokens||0),0);
+  const completion=stages.reduce((n,x)=>n+(x.completionTokens||0),0);
+  const latency=stages.reduce((n,x)=>n+(x.latencyMs||0),0)+(r.searchLatencyMs||0);
+  return {prompt, completion, latency};
+}
+
+function toolUsageRow(label, stage, missingNote){
+  if(!stage){
+    return `<tr><td>${esc(label)}</td><td colspan="5" class="hint">${esc(missingNote||'未执行')}</td></tr>`;
+  }
+  return `<tr><td>${esc(label)}</td><td>${esc(stage.model||'—')}</td>
+    <td>${fmtNum(stage.promptTokens)}</td>
+    <td>${fmtNum(stage.cacheHitTokens)} / ${fmtNum(stage.cacheMissTokens)}</td>
+    <td>${fmtNum(stage.completionTokens)}</td>
+    <td>${fmtNum(stage.latencyMs)} ms</td></tr>`;
+}
+
+function renderToolUsage(u){
+  const stages=[u.decision,u.summary,u.final].filter(Boolean);
+  const prompt=stages.reduce((n,x)=>n+(x.promptTokens||0),0);
+  const completion=stages.reduce((n,x)=>n+(x.completionTokens||0),0);
+  let html=`<h3 style="font-size:13px;color:var(--accent);margin:16px 0 6px">Token 消耗</h3>
+    <table><thead><tr><th>阶段</th><th>模型</th><th>prompt</th><th>缓存命中 / 未命中</th><th>输出</th><th>耗时</th></tr></thead><tbody>
+    ${toolUsageRow('主模型·工具判定',u.decision,'未执行')}
+    ${toolUsageRow('总结子对话',u.summary,'未执行（搜索失败/无结果或旧记录）')}
+    ${toolUsageRow('主对话·最终回复',u.final,'未执行')}
+    </tbody></table>
+    <div class="hint">合计：prompt ${fmtNum(prompt)} token，输出 ${fmtNum(completion)} token；注入主对话的【联网搜索】块估算 ≈ ${fmtNum(u.injectedTokens)} token；搜索 ${fmtNum(u.searchCount)} 条，摘要上限 ${fmtNum(u.summaryMaxChars)} 字${u.summaryModel?`；总结模型 ${esc(u.summaryModel)}`:''}。</div>`;
+  return html;
+}
+
+function renderToolDetail(r){
+  const st=TOOL_STATUS_TEXT[r.status]||[r.status||'未知状态',''];
+  const u=parseToolUsage(r);
+  const isNew=!!(r.summaryPrompt||r.summaryText||r.injectedBlock||r.usageJson);
+  const footer=`<div style="margin-top:14px"><button class="primary" onclick="openSessionFromTool('${esc(r.sessionId)}')">打开所在会话</button></div>`;
+  let html=`<div class="meta">
+    <span><b>时间</b> ${fmtUnix(r.createdAt)}</span>
+    <span><b>聊天</b> ${esc(r.chatName||short(r.chatId))}</span>
+    <span><b>会话</b> <code>${esc(r.sessionId)}</code> · #${esc(r.seq)}</span>
+    <span><b>本轮搜索</b> 第 ${fmtNum(r.attempt||1)} 次</span>
+    <span><b>状态</b> <span class="tag ${st[1]}">${esc(st[0])}</span></span>
+  </div>`;
+  if(r.errorCode||r.errorMessage){
+    html += `<div class="hint" style="color:var(--err)">${esc(r.errorCode||'')}${r.errorCode&&r.errorMessage?'：':''}${esc(r.errorMessage||'')}</div>`;
+  }
+
+  if(r.status==='not_called'){
+    html += `<div class="hint">模型本轮没有调用联网搜索；回答由模型自身知识和当时上下文生成。</div>`;
+    if(u) html += renderToolUsage(u);
+    return html+footer;
+  }
+
+  if(r.status==='invalid'){
+    html += `<div class="hint" style="color:var(--err)">模型输出了不合法的工具调用格式；本轮没有执行搜索，也没有把这段内容发给 QQ。</div>`;
+    if(r.command) html += `<div class="conv"><div class="conv-head"><span class="role assistant">assistant</span><span>工具格式错误原文</span></div><div class="conv-body">${esc(r.command)}</div></div>`;
+    return html+footer;
+  }
+
+  if(r.status==='limit_exceeded'){
+    html += `<div class="hint" style="color:var(--err)">${esc(r.errorMessage||'已达到联网搜索次数上限')}；这次没有调用 Search API，本轮回复被丢弃。</div>`;
+    if(r.command) html += `<div class="conv"><div class="conv-head"><span class="role assistant">assistant</span><span>模型工具指令（未执行）</span></div><div class="conv-body"><code>${esc(r.command)}</code></div></div>`;
+    if(u) html += renderToolUsage(u);
+    return html+footer;
+  }
+
+  html += `<div class="conv"><div class="conv-head"><span class="role assistant">assistant</span><span>工具指令（不发给 QQ）</span></div><div class="conv-body"><code>${esc(r.command||'—')}</code></div></div>`;
+  html += `<div class="meta">
+    <span><b>查询词</b> ${esc(r.query||'—')}</span>
+    <span><b>结果</b> ${fmtNum(r.resultCount)} 条</span>
+    ${r.searchLatencyMs!=null?`<span><b>Search API 耗时</b> ${fmtNum(r.searchLatencyMs)} ms</span>`:''}
+  </div>`;
+
+  if(u) html += renderToolUsage(u);
+  else html += `<div class="hint">旧格式记录：没有分阶段 Token 统计和总结子对话。</div>`;
+
+  const results=parseToolResults(r.resultsJson);
+  if(results.length){
+    html += `<h3 style="font-size:13px;color:var(--accent);margin:16px 0 6px">Search API 返回的原始结果</h3><ol style="margin:6px 0 0;padding-left:22px">`;
+    results.forEach(x=>{
+      const link=safeHttpUrl(x.url);
+      const title=esc(x.title||'（无标题）');
+      const titleHtml=link?`<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${title}</a>`:title;
+      const meta=[x.siteName, x.publishedAt].filter(Boolean).map(esc).join(' · ');
+      html += `<li style="margin-bottom:8px">${titleHtml}${meta?`<div class="hint" style="margin:0">${meta}</div>`:''}${x.snippet?`<div>${esc(x.snippet)}</div>`:''}${link?`<div class="hint" style="margin:0;word-break:break-all">${esc(link)}</div>`:''}</li>`;
+    });
+    html += '</ol>';
+  } else {
+    html += '<div class="hint">没有可展示的搜索结果。</div>';
+  }
+
+  if(isNew){
+    html += `<h3 style="font-size:13px;color:var(--accent);margin:16px 0 6px">总结子对话（独立调用，不带主对话人设/历史/工具节）</h3>`;
+    if(r.summaryPrompt){
+      html += `<div class="conv"><div class="conv-head"><span class="role system">system</span><span>总结提示词</span></div><div class="conv-body">${esc(r.summaryPrompt)}</div></div>`;
+    }
+    if(r.resultBlock){
+      html += `<details class="conv" open><summary class="conv-head"><span class="role user">user</span><span>查询词 + 搜索结果 + 字数要求</span></summary><div class="conv-body">${esc(r.resultBlock)}</div></details>`;
+    }
+    if(r.summaryText){
+      html += `<div class="conv"><div class="conv-head"><span class="role assistant">assistant</span><span>摘要输出</span></div><div class="conv-body">${esc(r.summaryText)}</div></div>`;
+    } else if(r.summaryPrompt){
+      html += `<div class="hint">总结子对话没有产出有效摘要${r.errorCode?'（'+esc(r.errorCode)+'）':''}。</div>`;
+    } else {
+      html += `<div class="hint">搜索${r.status==='failed'?'失败':'没有结果'}，没有执行总结子对话。</div>`;
+    }
+    if(r.injectedBlock){
+      html += `<div class="conv"><div class="conv-head"><span class="role user">user</span><span>实际加入主对话动态尾部的【联网搜索】块</span></div><div class="conv-body">${esc(r.injectedBlock)}</div></div>`;
+    }
+  } else {
+    html += `<div class="hint">这是旧版流程记录：当时把原始搜索结果直接回传给了主对话，没有独立总结子对话。</div>`;
+    if(r.resultBlock){
+      html += `<details class="conv"><summary class="conv-head"><span class="role user">user</span><span>旧流程回填给主对话的搜索结果</span></summary><div class="conv-body">${esc(r.resultBlock)}</div></details>`;
+    }
+  }
+
+  if(r.finalReply){
+    html += `<div class="conv"><div class="conv-head"><span class="role assistant">assistant</span><span>最终回复</span></div><div class="conv-body">${esc(r.finalReply)}</div></div>`;
+  } else if(u&&u.final==null){
+    html += `<div class="hint">这次搜索后模型继续发起了下一次搜索，最终回复见后续搜索记录。</div>`;
+  } else {
+    html += `<div class="hint">本轮没有留下最终回复。</div>`;
+  }
+  return html+footer;
+}
+
+function openToolDetail(id){
+  const r=toolRowCache.get(Number(id));
+  if(!r){toast('找不到这条联网搜索记录');return;}
+  document.getElementById('toolModalTitle').textContent='联网搜索详情'+(r.query?' · '+r.query:'');
+  document.getElementById('toolModalBody').innerHTML=renderToolDetail(r);
+  document.getElementById('toolModal').classList.add('open');
+}
+
+function closeToolDetail(){
+  const modal=document.getElementById('toolModal');
+  if(modal) modal.classList.remove('open');
+}
+
+function openSessionFromTool(sessionId){
+  closeToolDetail();
+  openSession(sessionId);
+}
+
+function renderRecentToolCalls(rows){
+  return `<table><thead><tr><th>时间</th><th>聊天</th><th>查询词</th><th>结果</th><th>Token（入/出）</th><th>耗时</th><th>状态</th><th></th></tr></thead><tbody>`+
+    rows.map(r=>{
+      const st=TOOL_STATUS_TEXT[r.status]||[r.status||'未知状态',''];
+      const u=toolUsageSummary(r);
+      return `<tr class="clickable" onclick="openToolDetail(${r.id})">
+        <td>${fmtUnix(r.createdAt)}</td>
+        <td>${esc(r.chatName||short(r.chatId))}</td>
+        <td>${r.attempt>1?'第'+r.attempt+'次 · ':''}${esc(r.query||'—')}</td>
+        <td>${fmtNum(r.resultCount)}</td>
+        <td>${u?`入 ${fmtNum(u.prompt)} / 出 ${fmtNum(u.completion)}`:'—'}</td>
+        <td>${u?fmtNum(u.latency)+' ms':'—'}</td>
+        <td><span class="tag ${st[1]}">${esc(st[0])}</span></td>
+        <td><button class="ghost" style="padding:2px 8px">查看</button></td>
+      </tr>`;
+    }).join('')+'</tbody></table>';
+}
+
+async function loadRecentToolCalls(){
+  const box=document.getElementById('recentToolCalls');
+  const meta=document.getElementById('toolCallsMeta');
+  if(!box) return;
+  try{
+    const rows=await api('/api/tool-calls?limit=20');
+    rows.forEach(r=>toolRowCache.set(r.id,r));
+    if(meta) meta.textContent=rows.length?`最近 ${rows.length} 次联网搜索（从新到旧）`:'还没有联网搜索记录';
+    box.innerHTML=rows.length
+      ? renderRecentToolCalls(rows)
+      : '<div class="hint">还没有联网搜索记录。模型调用联网搜索后，这里会显示查询词、结果条数、Token 消耗和耗时。</div>';
+  }catch(e){
+    if(meta) meta.textContent='读取失败';
+    box.innerHTML='<div class="hint" style="color:var(--err)">读取联网搜索记录失败：'+esc(e.message)+'</div>';
+  }
 }
 
 // 总结不是对话的一部分，但用户排查"它到底记住了什么"时最想看它：
@@ -1095,7 +1878,7 @@ async function loadStickerLog(){
 
 function esc(s){return (s==null?'':String(s)).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function short(h){return h?h.slice(0,14)+'…':'—';}
-initPaged();loadConfig();loadStatus();setInterval(loadStatus,5000);
+initPaged();loadConfig();loadStatus();loadMergeState();setInterval(loadStatus,5000);
 </script>
 </body>
 </html>

@@ -33,7 +33,9 @@ public static class ParamRegistry
     public const string CatTrigger = "触发与会话";
     public const string CatMemory = "记忆";
     public const string CatDialogue = "对话与输出";
+    public const string CatTools = "工具";
     public const string CatSticker = "表情包";
+    public const string CatVision = "图片 OCR";
     public const string CatOps = "运维";
     public const string CatRuntime = "运行时";
 
@@ -45,6 +47,9 @@ public static class ParamRegistry
         new("max_message_chars", ParamType.Int, CatTrigger,
             "单条入站聊天内容的长度上限（字符）；超过就整条过滤，不进对话/历史/记忆，也不触发回复。0=不限",
             JsonValue.Create(500), 0, 5000),
+        new("blocked_keywords", ParamType.StringList, CatTrigger,
+            "屏蔽词/字符：消息里包含其中任意一项就整条丢弃，不进上下文/历史/记忆，也不触发回复（英文不区分大小写）；空=关闭。多个用英文逗号分隔",
+            new JsonArray()),
         new("backfill_max_msgs", ParamType.Int, CatTrigger,
             "被触发时，把「自上次回复以来群里的发言」补进上下文的最大条数；0=关闭", JsonValue.Create(12), 0, 50),
         new("backfill_window_min", ParamType.Int, CatTrigger,
@@ -81,7 +86,9 @@ public static class ParamRegistry
             "每轮最多补几条；0=关闭", JsonValue.Create(4), 0, 10),
         new("person_memory_limit", ParamType.Int, CatMemory, "人物画像硬上限（字）", JsonValue.Create(100), 50, 500, BreaksCache: true),
         new("event_detail_limit", ParamType.Int, CatMemory, "事件详情上限（字）", JsonValue.Create(80), 40, 200, BreaksCache: true),
-        new("event_ttl_days", ParamType.Int, CatMemory, "多久未被注入则归档（不是删除）", JsonValue.Create(30), 7, 365, BreaksCache: true),
+        new("event_ttl_days", ParamType.Int, CatMemory,
+            "琐事事件创建满多少天归档（不是删除；不看是否使用过，重要/置顶不归档）",
+            JsonValue.Create(31), 7, 365, BreaksCache: true),
         new("archive_purge_days", ParamType.Int, CatMemory, "归档后多久物理删除", JsonValue.Create(365), 90, 3650),
         new("event_topk", ParamType.Int, CatMemory, "每次注入的事件条数上限", JsonValue.Create(5), 1, 20, BreaksCache: true),
         new("event_score_threshold", ParamType.Double, CatMemory, "检索分数阈值；低相关即使未满 TopK 也不注入", JsonValue.Create(0.35), 0, 1, BreaksCache: true),
@@ -106,6 +113,30 @@ public static class ParamRegistry
         new("history_keep_tokens", ParamType.Int, CatDialogue, "历史区保留 token 目标", JsonValue.Create(2400), 600, 8000, BreaksCache: true),
         new("summary_model", ParamType.String, CatDialogue, "总结用的模型；空=同 model", JsonValue.Create("")),
 
+        // ---------------- 工具 ----------------
+        new("web_search_enabled", ParamType.Bool, CatTools,
+            "联网搜索工具开关（默认关闭）。开启后系统前缀会生成【工具集】，模型可输出“搜索-查询词”调用 DeepSeek Search API；程序用独立总结子对话压缩结果，再把【联网搜索】摘要加入本轮尾部后由模型作答。关闭时不显示工具节。切换会让当前会话空闲后重建。",
+            JsonValue.Create(false), BreaksCache: true),
+        new("web_search_max_calls_per_turn", ParamType.Int, CatTools,
+            "每次回复内最多执行几次联网搜索；默认 1，范围 1–10。达到上限后模型若仍请求搜索，本轮回复会被丢弃并记 E_SEARCH_LIMIT",
+            JsonValue.Create(1), 1, 10),
+        new("web_search_max_calls_per_session", ParamType.Int, CatTools,
+            "整个会话累计最多执行几次联网搜索（会话轮换后清零）；默认 10，范围 1–200。达到上限后不再执行搜索并记 E_SEARCH_LIMIT",
+            JsonValue.Create(10), 1, 200),
+        new("web_search_max_results", ParamType.Int, CatTools,
+            "联网搜索使用的最大结果条数；传给 Search API 的 count，也是交给总结子对话的条数上限",
+            JsonValue.Create(3), 1, 10),
+        new("web_search_date_words", ParamType.StringList, CatTools,
+            "搜索词里自动替换成当天日期的词，用英文逗号分隔；留空=不替换。多个词同时命中只保留一个日期，默认：最新,实时,今日,今天",
+            new JsonArray(
+                JsonValue.Create("最新"),
+                JsonValue.Create("实时"),
+                JsonValue.Create("今日"),
+                JsonValue.Create("今天"))),
+        new("web_search_summary_max_chars", ParamType.Int, CatTools,
+            "总结子对话输出的摘要最大字数；提示词和程序截断都会限制在这个长度内",
+            JsonValue.Create(50), 20, 500),
+
         // ---------------- 表情包 ----------------
         // 关键词、触发最低权重是每张图各自的（存在 sticker 表里）；这里只有全局旋钮。
         new("sticker_enabled", ParamType.Bool, CatSticker,
@@ -121,6 +152,20 @@ public static class ParamRegistry
         new("sticker_active_when_no_msg", ParamType.Bool, CatSticker,
             "全量模式下这一轮没有可被动回复的 msg_id（主动接话 / 消息超过 5 分钟）时，是否允许按主动消息发送；关掉=这种场景不发",
             JsonValue.Create(true)),
+
+        // ---------------- 图片 OCR ----------------
+        new("image_ocr_enabled", ParamType.Bool, CatVision,
+            "可选的入站图片 OCR：把图片里的文字识别出来注入对话（默认关闭）。识别失败/空结果/超时/纯图无可读文字时，一律按没有收到图片处理；图片本身不进 prompt。",
+            JsonValue.Create(false)),
+        new("image_ocr_max_chars", ParamType.Int, CatVision,
+            "每张图片 OCR 文字上限（字符，规范化后计数）；超出截断并加“已截断”标记",
+            JsonValue.Create(300), 20, 1000),
+        new("image_ocr_max_images", ParamType.Int, CatVision,
+            "每条消息最多识别几张图片（超出部分忽略）",
+            JsonValue.Create(1), 1, 4),
+        new("image_ocr_timeout_ms", ParamType.Int, CatVision,
+            "单条消息的图片下载+OCR 超时（毫秒）；超时按没有图片处理",
+            JsonValue.Create(4000), 500, 15000),
 
         // ---------------- 运维 ----------------
         new("archive_job_time", ParamType.TimeOfDay, CatOps, "每日归档扫描时刻 HH:mm", JsonValue.Create("04:00")),

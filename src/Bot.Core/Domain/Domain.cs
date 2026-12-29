@@ -1,5 +1,22 @@
 namespace Bot.Core.Domain;
 
+/// <summary>
+/// 入站消息里的图片引用。适配器只负责把平台给的引用带出来，真正的下载/解码/OCR 由运行时异步完成；
+/// 任何字段都不应该直接写进 prompt。
+/// </summary>
+public sealed record IncomingImage
+{
+    /// <summary>平台提供的临时下载地址（http/https）。</summary>
+    public string? Url { get; init; }
+
+    /// <summary>OneBot 等协议里的文件标识：可能是本地路径、base64:// 或协议端文件名。</summary>
+    public string? File { get; init; }
+
+    public string? FileName { get; init; }
+
+    public string? ContentType { get; init; }
+}
+
 /// <summary>聊天场所类型。QQ 群用 Group，好友/单聊用 Direct。</summary>
 public enum ChatKind
 {
@@ -100,6 +117,18 @@ public sealed record IncomingMessage
 
     /// <summary>平台原始事件名（GROUP_MESSAGE_CREATE / GROUP_AT_MESSAGE_CREATE / …），仅用于诊断与能力推断。</summary>
     public string? EventType { get; init; }
+
+    /// <summary>
+    /// 本条消息附带的图片引用（平台原样下发，不含识别结果）。
+    /// 只有开启图片 OCR 且 OCR 成功时才真正产生 token；图片本身永远不进 prompt。
+    /// </summary>
+    public IReadOnlyList<IncomingImage> Images { get; init; } = Array.Empty<IncomingImage>();
+
+    /// <summary>
+    /// 运行时异步识别出的图片文字（已规范化、截断）。只用于在动态尾部让模型看到，不参与
+    /// 关键词/疑问句触发判定，也不会进入冻结前缀。识别失败时保持 null。
+    /// </summary>
+    public string? OcrText { get; set; }
 }
 
 public sealed record SessionTurn(string Role, string Content, TurnKind Kind = TurnKind.History)
@@ -136,6 +165,12 @@ public sealed class Session
 
     /// <summary>前缀冻结副本：会话内不变，用于哈希复核与审计。</summary>
     public string? PrefixText { get; private set; }
+
+    /// <summary>只含当前来源资料的总结前缀。可以为空；总结不得把借用来的另一库资料重新写回本库。</summary>
+    public string? SummaryPrefixText { get; private set; }
+
+    /// <summary>总结前缀去掉立场与动态状态后的底稿；会话中途修改开关时据此重新组装。</summary>
+    public string? SummaryBasePrefixText { get; private set; }
 
     public string? PrefixHash { get; private set; }
 
@@ -181,6 +216,12 @@ public sealed class Session
         PrefixText = text;
         PrefixHash = hash;
         PrefixTokens = tokens;
+    }
+
+    public void SetSummaryPrefix(string text, string? baseText = null)
+    {
+        SummaryPrefixText = text;
+        SummaryBasePrefixText = baseText;
     }
 
     public void AppendTurn(SessionTurn turn)

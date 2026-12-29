@@ -419,7 +419,7 @@ public sealed class QqGateway : IAsyncDisposable
                         }
                         else
                         {
-                            _log.LogInformation("收到无文本消息（图片/语音/卡片/聊天记录），已忽略，不进入对话");
+                            _log.LogInformation("收到无文本消息（语音/卡片/聊天记录等非图片内容），已忽略，不进入对话");
                         }
                     }
                     else
@@ -618,6 +618,7 @@ public static class QqPayloadMapper
         }
 
         var mentions = ParseMentions(data);
+        var images = ParseImages(data);
 
         // 官方文档：mentions 里带 bot 字段。被 @ 的用户列表里只要有机器人，就是 @ 了机器人。
         // 这比在 content 里找 "<qqbot-at-user>" 可靠得多——全量模式根本不发那个标签。
@@ -626,10 +627,10 @@ public static class QqPayloadMapper
                            || rawContent.Contains("<qqbot-at-user", StringComparison.OrdinalIgnoreCase);
 
         var content = CleanContent(rawContent, mentions);
-        if (content.Length == 0)
+        if (content.Length == 0 && images.Count == 0)
         {
-            // 纯图片/语音/卡片/合并转发：机器人看不到内容，也不能编。
-            // 这类消息不进入对话（不进未读缓冲、不进历史、不触发回复）。
+            // 纯语音/卡片/合并转发等：没有文字也没有可识别图片，不进入对话。
+            // 纯图片会带着 Images 引用继续往下走，是否真的进 prompt 由运行时的 OCR 开关与识别结果决定。
             return null;
         }
 
@@ -660,6 +661,7 @@ public static class QqPayloadMapper
                 UnionOpenId = unionOpenId,
                 SenderName = Trim(username),
                 Content = content,
+                Images = images,
                 MentionsBot = botMentioned,
                 MessageId = messageId,
                 Timestamp = timestamp,
@@ -679,6 +681,7 @@ public static class QqPayloadMapper
                 UnionOpenId = unionOpenId,
                 SenderName = Trim(username),
                 Content = content,
+                Images = images,
                 MentionsBot = true,
                 MessageId = messageId,
                 Timestamp = timestamp,
@@ -719,6 +722,79 @@ public static class QqPayloadMapper
         }
 
         return list;
+    }
+
+    /// <summary>
+    /// 平台只下发附件引用（url/filename/content_type），不下载也不在网关里 OCR。
+    /// 只挑图片附件；语音/文件等仍然按原样忽略。
+    /// </summary>
+    private static List<IncomingImage> ParseImages(JsonElement data)
+    {
+        var images = new List<IncomingImage>();
+        if (!data.TryGetProperty("attachments", out var attachments) || attachments.ValueKind != JsonValueKind.Array)
+        {
+            return images;
+        }
+
+        foreach (var item in attachments.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var url = item.TryGetProperty("url", out var urlEl) && urlEl.ValueKind == JsonValueKind.String
+                ? urlEl.GetString() : null;
+            var fileName = item.TryGetProperty("filename", out var nameEl) && nameEl.ValueKind == JsonValueKind.String
+                ? nameEl.GetString() : null;
+            var contentType = item.TryGetProperty("content_type", out var typeEl) && typeEl.ValueKind == JsonValueKind.String
+                ? typeEl.GetString() : null;
+
+            if (!IsImageAttachment(contentType, fileName, url))
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(url) && string.IsNullOrWhiteSpace(fileName))
+            {
+                continue;
+            }
+
+            images.Add(new IncomingImage
+            {
+                Url = Trim(url),
+                FileName = Trim(fileName),
+                ContentType = Trim(contentType),
+            });
+        }
+
+        return images;
+    }
+
+    private static bool IsImageAttachment(string? contentType, string? fileName, string? url)
+    {
+        if (!string.IsNullOrWhiteSpace(contentType))
+        {
+            return contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return HasImageExtension(fileName) || HasImageExtension(url);
+    }
+
+    private static bool HasImageExtension(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var path = value;
+        if (Uri.TryCreate(value, UriKind.Absolute, out var uri))
+        {
+            path = uri.AbsolutePath;
+        }
+
+        return Path.GetExtension(path).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".bmp";
     }
 
     /// <summary>

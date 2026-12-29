@@ -11,12 +11,14 @@ public sealed class ConfigService
     private readonly object _gate = new();
     private readonly Dictionary<string, EffectiveConfig> _cache = new(StringComparer.Ordinal);
     private readonly List<string> _warnings = new();
+    private readonly string _source;
     private AppSettings _settings;
     private Dictionary<string, JsonObject> _globalSnapshot = new(StringComparer.Ordinal);
 
-    public ConfigService(AppSettings settings)
+    public ConfigService(AppSettings settings, string source = "qq")
     {
         _settings = settings;
+        _source = string.Equals(source, "snowluma", StringComparison.OrdinalIgnoreCase) ? "snowluma" : "qq";
         Rebuild();
     }
 
@@ -57,9 +59,22 @@ public sealed class ConfigService
 
     public EffectiveConfig ForChat(string chatId)
     {
+        var scope = ScopeKey(chatId);
         lock (_gate)
         {
-            return _cache.TryGetValue(chatId, out var cached) ? cached : BuildLocked(chatId);
+            return _cache.TryGetValue(scope, out var cached) ? cached : BuildLocked(scope, chatId);
+        }
+    }
+
+    /// <summary>群级覆盖按来源隔离。官方沿用旧裸键；SnowLuma 用内部前缀，界面仍只传原始群号。</summary>
+    private string ScopeKey(string chatId) =>
+        _source == "qq" || string.IsNullOrEmpty(chatId) ? chatId : _source + ":" + chatId;
+
+    public bool IsPaused(string chatId)
+    {
+        lock (_gate)
+        {
+            return _settings.Chats.TryGetValue(ScopeKey(chatId), out var chat) && chat.Paused;
         }
     }
 
@@ -80,10 +95,11 @@ public sealed class ConfigService
     {
         lock (_gate)
         {
-            if (!_settings.Chats.TryGetValue(chatId, out var chat))
+            var scope = ScopeKey(chatId);
+            if (!_settings.Chats.TryGetValue(scope, out var chat))
             {
                 chat = new ChatSettings();
-                _settings.Chats[chatId] = chat;
+                _settings.Chats[scope] = chat;
             }
 
             mutate(chat);
@@ -119,11 +135,11 @@ public sealed class ConfigService
         _warnings.AddRange(probe);
     }
 
-    private EffectiveConfig BuildLocked(string chatId)
+    private EffectiveConfig BuildLocked(string scope, string rawChatId)
     {
         JsonObject? chatParameters = null;
         var preset = _settings.Preset;
-        if (_settings.Chats.TryGetValue(chatId, out var chat))
+        if (_settings.Chats.TryGetValue(scope, out var chat))
         {
             chatParameters = chat.Parameters.Count == 0 ? null : chat.Parameters;
             if (!string.IsNullOrWhiteSpace(chat.Preset))
@@ -136,7 +152,7 @@ public sealed class ConfigService
         var set = ConfigResolver.Resolve(preset, _settings.Parameters, chatParameters, warnings);
         foreach (var warning in warnings)
         {
-            var tagged = $"[{chatId}] {warning}";
+            var tagged = $"[{rawChatId}] {warning}";
             if (!_warnings.Contains(tagged))
             {
                 _warnings.Add(tagged);
@@ -144,7 +160,7 @@ public sealed class ConfigService
         }
 
         var effective = new EffectiveConfig(set);
-        _cache[chatId] = effective;
+        _cache[scope] = effective;
         return effective;
     }
 }

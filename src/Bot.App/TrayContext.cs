@@ -23,8 +23,8 @@ public sealed class TrayContext : ApplicationContext
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开设置 / 看板", null, (_, _) => OpenWeb());
-        menu.Items.Add("打开日志目录", null, (_, _) => OpenFolder(AppPaths.LogDirectory));
-        menu.Items.Add("打开数据目录", null, (_, _) => OpenFolder(AppPaths.Root));
+        menu.Items.Add("打开日志目录", null, (_, _) => OpenFolder(_host.LogDirectory));
+        menu.Items.Add("打开数据目录", null, (_, _) => OpenFolder(_host.DataDirectory));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => Exit());
 

@@ -20,7 +20,7 @@ public sealed class MemoryOpLog
         ["event"] = ("event_id", new[]
         {
             "event_id", "time_text", "time_norm", "location", "location_label", "detail", "importance", "pinned",
-            "status", "last_used_at", "injected_count", "content_hash", "created_at", "archived_at",
+            "status", "last_used_at", "injected_count", "content_hash", "created_at", "archived_at", "event_kind",
         }),
     };
 
@@ -69,6 +69,7 @@ public sealed class MemoryOpLog
         ["content_hash"] = row.ContentHash,
         ["created_at"] = row.CreatedAt,
         ["archived_at"] = row.ArchivedAt,
+        ["event_kind"] = row.EventKind,
     };
 
     public void Append(string batchId, string op, string table, long rowId, object? before, object? after, string source)

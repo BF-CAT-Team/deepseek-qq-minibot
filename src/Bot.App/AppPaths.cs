@@ -1,4 +1,14 @@
+using Bot.Core.Config;
+
 namespace Bot.App;
+
+/// <summary>某个连接类型独占的一套运行文件。官方保持历史根目录；其他连接放独立子目录。</summary>
+public sealed record ProfileStorage(
+    string Source,
+    string Root,
+    string DbFile,
+    string LogDirectory,
+    string StickerDirectory);
 
 /// <summary>
 /// 数据目录。优先绿色便携：exe 同级的 <c>data\</c>；不可写（例如装在 Program Files）时回落到
@@ -20,6 +30,45 @@ public static class AppPaths
     public static string StickerDirectory => Path.Combine(Root, "stickers");
 
     public static bool IsPortable { get; private set; }
+
+    public static string ResolveConnectionType(AppSettings settings)
+    {
+        if (!string.IsNullOrWhiteSpace(settings.Connection.Type))
+        {
+            var value = settings.Connection.Type.Trim().ToLowerInvariant();
+            return value is "qq" or "snowluma" or "mock" ? value : "qq";
+        }
+
+        return SettingsStore.LegacyConnectionType(settings.Qq.Adapter);
+    }
+
+    public static ProfileStorage ResolveProfile(string connectionType)
+    {
+        var source = connectionType.ToLowerInvariant() switch
+        {
+            "snowluma" => "snowluma",
+            "mock" => "mock",
+            _ => "qq",
+        };
+
+        if (source == "qq")
+        {
+            return new ProfileStorage("qq", Root, DbFile, LogDirectory, StickerDirectory);
+        }
+
+        var profileRoot = Path.Combine(Root, source);
+        return new ProfileStorage(
+            source,
+            profileRoot,
+            Path.Combine(profileRoot, "bot.db"),
+            Path.Combine(profileRoot, "logs"),
+            Path.Combine(profileRoot, "stickers"));
+    }
+
+    public static string OtherDatabase(string source) =>
+        source == "snowluma"
+            ? ResolveProfile("qq").DbFile
+            : ResolveProfile("snowluma").DbFile;
 
     private static string Resolve()
     {

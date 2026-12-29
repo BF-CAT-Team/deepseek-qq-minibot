@@ -52,6 +52,8 @@ public static class ErrorCodes
     public const string Auth = "E_AUTH";
     public const string Network = "E_NETWORK";
     public const string Config = "E_CONFIG";
+    public const string ToolProtocol = "E_TOOL_PROTOCOL";
+    public const string SearchLimit = "E_SEARCH_LIMIT";
 }
 
 /// <summary>

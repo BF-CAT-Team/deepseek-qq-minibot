@@ -101,8 +101,17 @@ public sealed record SessionView(
     /// <summary>运行时状态（idle/active/summarizing/closed）。会话不在内存里时为 null。</summary>
     public string? LiveState { get; init; }
 
+    /// <summary>该聊天当前内存里的最新会话 ID；用来提示用户正在看的可能是旧会话。</summary>
+    public string? LiveSessionId { get; init; }
+
     /// <summary>会话结束时的总结；未总结 / v1.3 之前的老会话为 null。</summary>
     public SessionSummaryView? Summary { get; init; }
+
+    /// <summary>本会话的冻结前缀是否包含【工具集】。</summary>
+    public bool HasToolSection { get; init; }
+
+    /// <summary>本会话每一轮的工具判定/调用记录；包含“未调用联网搜索”。</summary>
+    public IReadOnlyList<ToolTraceRow> ToolCalls { get; init; } = Array.Empty<ToolTraceRow>();
 }
 
 /// <summary>
@@ -115,6 +124,7 @@ public sealed class SessionInspector
     private readonly SessionManager _sessions;
     private readonly RequestLogStore _requests;
     private readonly SummaryRecordStore _summaryRecords;
+    private readonly ToolTraceStore _toolTraces;
     private readonly TokenEstimator _estimator;
 
     public SessionInspector(Db db, SessionManager sessions, RequestLogStore requests, TokenEstimator estimator)
@@ -123,6 +133,7 @@ public sealed class SessionInspector
         _sessions = sessions;
         _requests = requests;
         _summaryRecords = new SummaryRecordStore(db);
+        _toolTraces = new ToolTraceStore(db);
         _estimator = estimator;
     }
 
@@ -239,6 +250,8 @@ public sealed class SessionInspector
             requests)
         {
             Summary = summary,
+            HasToolSection = row.PrefixText.Contains(ToolProtocol.SectionHeader, StringComparison.Ordinal),
+            ToolCalls = _toolTraces.BySession(sessionId),
         };
     }
 

@@ -19,11 +19,42 @@ public sealed class AppSettings
 
     public LlmSettings Llm { get; set; } = new();
 
+    /// <summary>当前真实消息连接。空 = 旧配置，从 qq.adapter 推断。</summary>
+    public ConnectionSettings Connection { get; set; } = new();
+
     public QqSettings Qq { get; set; } = new();
+
+    public SnowLumaSettings SnowLuma { get; set; } = new();
+
+    /// <summary>同名人物及关联事件是否合并读取。默认开启；原始库仍各自写入。</summary>
+    public CrossSourceMemorySettings CrossSourceMemory { get; set; } = new();
 
     public PersonaSettings Persona { get; set; } = new();
 
+    /// <summary>跨群共享的心情 / 专属记忆开关。只控制是否参与提示词与总结，不清除已有状态。</summary>
+    public MindSettings Mind { get; set; } = new();
+
     public ServerSettings Server { get; set; } = new();
+}
+
+public sealed class ConnectionSettings
+{
+    /// <summary>qq=官方 QQ；snowluma=SnowLuma OneBot；mock 仅开发试聊。</summary>
+    public string Type { get; set; } = string.Empty;
+}
+
+public sealed class SnowLumaSettings
+{
+    public string WsUrl { get; set; } = "ws://127.0.0.1:3001/";
+
+    public string AccessToken { get; set; } = string.Empty;
+
+    public int MaxEventAgeSeconds { get; set; } = 120;
+}
+
+public sealed class CrossSourceMemorySettings
+{
+    public bool Enabled { get; set; } = true;
 }
 
 public sealed class ChatSettings
@@ -89,6 +120,34 @@ public sealed class PersonaSettings
     /// 它属于前缀区，改动会让当前会话在下次空闲时自动重建。
     /// </summary>
     public string Rules { get; set; } = string.Empty;
+
+    /// <summary>是否启用独立的「立场」模块；关闭时整块不进入提示词。</summary>
+    public bool StanceEnabled { get; set; } = true;
+
+    /// <summary>立场版本：balanced / gentle / direct / custom。</summary>
+    public string StanceMode { get; set; } = StancePresets.Balanced;
+
+    /// <summary>自定义立场正文；仅 StanceMode=custom 时生效。</summary>
+    public string StanceCustom { get; set; } = string.Empty;
+}
+
+public sealed class MindSettings
+{
+    public const int DefaultSelfMemoryLimit = 300;
+    public const int MinSelfMemoryLimit = 100;
+    public const int MaxSelfMemoryLimit = 800;
+
+    public bool MoodEnabled { get; set; } = true;
+
+    public bool SelfMemoryEnabled { get; set; } = true;
+
+    /// <summary>专属记忆字数上限（全局共享状态，不能按群覆盖）。</summary>
+    public int SelfMemoryLimit { get; set; } = DefaultSelfMemoryLimit;
+
+    public int EffectiveSelfMemoryLimit => NormalizeSelfMemoryLimit(SelfMemoryLimit);
+
+    public static int NormalizeSelfMemoryLimit(int value) =>
+        value <= 0 ? DefaultSelfMemoryLimit : Math.Clamp(value, MinSelfMemoryLimit, MaxSelfMemoryLimit);
 }
 
 public sealed class ServerSettings
@@ -133,9 +192,21 @@ public static class SettingsStore
                 return new AppSettings();
             }
 
+            settings.Mind ??= new MindSettings();
+            settings.Mind.SelfMemoryLimit = Math.Clamp(
+                settings.Mind.SelfMemoryLimit <= 0 ? MindSettings.DefaultSelfMemoryLimit : settings.Mind.SelfMemoryLimit,
+                MindSettings.MinSelfMemoryLimit, MindSettings.MaxSelfMemoryLimit);
+            settings.Persona ??= new PersonaSettings();
+            settings.Persona.StanceMode = StancePresets.NormalizeMode(settings.Persona.StanceMode);
+
             // reply_length 从"极简/简短/标准"改成数值：旧配置不迁移的话会落回默认值 + 一条告警。
             MigrateLegacyReplyLength(settings.Parameters);
             RemoveObsoleteParameters(settings.Parameters);
+            if (string.IsNullOrWhiteSpace(settings.Connection.Type))
+            {
+                settings.Connection.Type = LegacyConnectionType(settings.Qq.Adapter);
+            }
+
             foreach (var chat in settings.Chats.Values)
             {
                 MigrateLegacyReplyLength(chat.Parameters);
@@ -183,6 +254,11 @@ public static class SettingsStore
         File.WriteAllText(temp, json);
         File.Move(temp, path, overwrite: true);
     }
+
+    public static string LegacyConnectionType(string? adapter) =>
+        string.Equals(adapter, "qq", StringComparison.OrdinalIgnoreCase) ? "qq"
+        : string.Equals(adapter, "snowluma", StringComparison.OrdinalIgnoreCase) ? "snowluma"
+        : "mock";
 }
 
 /// <summary>已知模型的上下文窗口，用于把 session_token_cap=0 解析成具体值。</summary>
@@ -227,6 +303,12 @@ public sealed class EffectiveConfig
     /// 防止粘贴的长文/聊天记录把 token 预算和上下文一口气撑爆。
     /// </summary>
     public int MaxMessageChars => Params.GetInt("max_message_chars");
+
+    /// <summary>
+    /// 入站屏蔽词/字符：消息里包含其中任意一项就整条丢弃（英文不区分大小写）；空=关闭。
+    /// 和长度闸门同级——被屏蔽的消息不建档、不入库、不进任何缓冲，也就不可能出现在上下文里。
+    /// </summary>
+    public IReadOnlyList<string> BlockedKeywords => Params.GetStringList("blocked_keywords");
 
     /// <summary>被触发时补进上下文的"旁听"消息上限（0=关闭）。</summary>
     public int BackfillMaxMsgs => Params.GetInt("backfill_max_msgs");
@@ -334,6 +416,25 @@ public sealed class EffectiveConfig
 
     public string SummaryModel => Params.GetString("summary_model");
 
+    // ---- 工具 ----
+    /// <summary>是否启用联网搜索工具；关闭时提示词里不出现工具节，也不拦截“搜索-”输出。</summary>
+    public bool WebSearchEnabled => Params.GetBool("web_search_enabled");
+
+    /// <summary>同一轮回复里最多执行几次联网搜索（模型可连续请求搜索，由程序限制次数）。</summary>
+    public int WebSearchMaxCallsPerTurn => Params.GetInt("web_search_max_calls_per_turn");
+
+    /// <summary>同一个会话（轮换前）累计最多执行几次联网搜索。</summary>
+    public int WebSearchMaxCallsPerSession => Params.GetInt("web_search_max_calls_per_session");
+
+    /// <summary>Search API 请求条数，也是交给总结子对话的结果条数上限。</summary>
+    public int WebSearchMaxResults => Params.GetInt("web_search_max_results");
+
+    /// <summary>搜索词中命中后会被替换为当天日期的词（英文逗号分隔配置，空=不替换）。</summary>
+    public IReadOnlyList<string> WebSearchDateWords => Params.GetStringList("web_search_date_words");
+
+    /// <summary>总结子对话摘要的最大字数（提示词约束 + 程序硬截断）。</summary>
+    public int WebSearchSummaryMaxChars => Params.GetInt("web_search_summary_max_chars");
+
     // ---- 表情包 ----
     /// <summary>回复发出后是否追加表情包（表情包不进入对话历史，也不改 prompt）。</summary>
     public bool StickerEnabled => Params.GetBool("sticker_enabled");
@@ -352,6 +453,19 @@ public sealed class EffectiveConfig
     /// 是否允许按主动消息发送表情包。关掉=这种场景宁可少发，也不占主动消息频控。
     /// </summary>
     public bool StickerActiveWhenNoMsg => Params.GetBool("sticker_active_when_no_msg");
+
+    // ---- 图片 OCR ----
+    /// <summary>可选的入站图片 OCR 注入开关；默认关闭。只影响动态尾部，不参与前缀缓存。</summary>
+    public bool ImageOcrEnabled => Params.GetBool("image_ocr_enabled");
+
+    /// <summary>每张图片 OCR 文字上限（规范化后的字符数），超出截断。</summary>
+    public int ImageOcrMaxChars => Params.GetInt("image_ocr_max_chars");
+
+    /// <summary>每条消息最多识别几张图片。</summary>
+    public int ImageOcrMaxImages => Params.GetInt("image_ocr_max_images");
+
+    /// <summary>单条消息的图片下载 + OCR 超时（毫秒）。</summary>
+    public int ImageOcrTimeoutMs => Params.GetInt("image_ocr_timeout_ms");
 
     // ---- 运维 ----
     public TimeOnly ArchiveJobTime => Params.GetTimeOfDay("archive_job_time");

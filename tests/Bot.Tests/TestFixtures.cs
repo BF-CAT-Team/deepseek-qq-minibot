@@ -1,14 +1,60 @@
 using System.Text.Json.Nodes;
 using Bot.Core;
+using Bot.Core.Abstractions;
 using Bot.Core.Config;
 using Bot.Core.Domain;
 using Bot.Core.Llm;
 using Bot.Core.Memory;
 using Bot.Core.Runtime;
+using Bot.Core.Search;
 using Bot.Core.Text;
 using Bot.QQ;
 
 namespace Bot.Tests;
+
+/// <summary>可编程的假 OCR 引擎：验证运行时对结果/失败/超时/调用的处理，不依赖 Windows OCR。</summary>
+public sealed class FakeOcrEngine : IOcrEngine
+{
+    public string Name => "fake-ocr";
+
+    public bool IsAvailable { get; set; } = true;
+
+    public string Status => IsAvailable ? "可用 · fake" : "不可用：fake";
+
+    public Func<byte[], CancellationToken, Task<OcrReadResult>> Handler { get; set; } =
+        (_, _) => Task.FromResult(OcrReadResult.Failed("未配置"));
+
+    public List<byte[]> Calls { get; } = new();
+
+    public int CallCount
+    {
+        get
+        {
+            lock (Calls)
+            {
+                return Calls.Count;
+            }
+        }
+    }
+
+    public Task<OcrReadResult> ReadTextAsync(byte[] imageBytes, CancellationToken cancellationToken)
+    {
+        lock (Calls)
+        {
+            Calls.Add(imageBytes);
+        }
+
+        return Handler(imageBytes, cancellationToken);
+    }
+
+    public static FakeOcrEngine Returning(string? text)
+    {
+        return new FakeOcrEngine
+        {
+            Handler = (_, _) => Task.FromResult(OcrReadResult.Success(text)),
+        };
+    }
+}
 
 public sealed class FakeClock : IClock
 {
@@ -24,6 +70,9 @@ public sealed class FakeChatModel : IChatModel
     /// <summary>非空时所有请求都按这个错误码失败（测试总结失败的分支）。</summary>
     public string? FailWith { get; set; }
 
+    /// <summary>非空时优先按请求返回自定义结果；返回 null 则继续走 Reply/FailWith。</summary>
+    public Func<ChatCompletionRequest, LlmResult?>? ResultOverride { get; set; }
+
     public List<ChatCompletionRequest> Requests { get; } = new();
 
     public Task<LlmResult> CompleteAsync(ChatCompletionRequest request, CancellationToken cancellationToken)
@@ -31,6 +80,11 @@ public sealed class FakeChatModel : IChatModel
         lock (Requests)
         {
             Requests.Add(request);
+        }
+
+        if (ResultOverride?.Invoke(request) is { } overridden)
+        {
+            return Task.FromResult(overridden);
         }
 
         if (FailWith is not null)
@@ -50,7 +104,8 @@ public sealed class Harness : IAsyncDisposable
     public const string ChatId = "mock-group";
     public const string UserOpenId = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
-    public Harness(string? parametersJson = null, Action<JsonObject>? tweakParameters = null)
+    public Harness(string? parametersJson = null, Action<JsonObject>? tweakParameters = null,
+        Action<AppSettings>? tweakSettings = null, IOcrEngine? ocr = null, WebSearchProvider? webSearch = null)
     {
         var dir = Path.Combine(AppContext.BaseDirectory, "testdata", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -68,6 +123,7 @@ public sealed class Harness : IAsyncDisposable
             Parameters = parameters,
         };
         settings.Llm.ApiKey = "test-key";
+        tweakSettings?.Invoke(settings);
 
         Config = new ConfigService(settings);
         OpLog = new MemoryOpLog(Db);
@@ -81,6 +137,7 @@ public sealed class Harness : IAsyncDisposable
         Estimator = new TokenEstimator();
         Adapter = new MockChatAdapter();
         Model = new FakeChatModel();
+        Mind = new MindStateStore(Db);
 
         var applier = new SummaryApplier(Db, Identity, Events, OpLog, Clock);
         Applier = applier;
@@ -99,7 +156,10 @@ public sealed class Harness : IAsyncDisposable
             Estimator,
             Adapter,
             new ModelProvider(factory: _ => Model),
-            stickers: Stickers);
+            stickers: Stickers,
+            mind: Mind,
+            ocr: ocr,
+            webSearch: webSearch);
 
         Adapter.MessageReceived += message => Runtime.EnqueueAsync(message);
     }
@@ -155,9 +215,18 @@ public sealed class Harness : IAsyncDisposable
 
     public FakeChatModel Model { get; }
 
+    public MindStateStore Mind { get; }
+
     public ChatRuntime Runtime { get; }
 
     public EffectiveConfig ConfigFor(string? chatId = null) => Config.ForChat(chatId ?? ChatId);
+
+    public void Configure(Action<AppSettings> mutate)
+    {
+        var settings = Config.Raw;
+        mutate(settings);
+        Config.Update(settings);
+    }
 
     /// <summary>1×1 的合法 PNG；表情包仓库只校验文件头，内容本身不影响测试。</summary>
     public static readonly byte[] TestPng = Convert.FromBase64String(
@@ -181,6 +250,41 @@ public sealed class Harness : IAsyncDisposable
             ChatDisplayName = "本地测试群",
             EventType = eventType,
         });
+    }
+
+    /// <summary>注入一条带图片引用的消息；字节由 Adapter.ImageLoader 提供。</summary>
+    public async Task SendImageAsync(string content = "", bool mention = true, string? openId = null,
+        string chatId = ChatId, string? eventType = null, params Bot.Core.Domain.IncomingImage[] images)
+    {
+        await Adapter.InjectAsync(new IncomingMessage
+        {
+            ChatId = chatId,
+            Kind = ChatKind.Group,
+            OpenId = openId ?? UserOpenId,
+            Content = content,
+            MentionsBot = mention,
+            MessageId = Guid.NewGuid().ToString("N")[..16],
+            Timestamp = Clock.UtcNow,
+            ChatDisplayName = "本地测试群",
+            EventType = eventType,
+            Images = images.Length > 0
+                ? images
+                : new[] { new Bot.Core.Domain.IncomingImage { Url = "mock://image", FileName = "test.png", ContentType = "image/png" } },
+        });
+    }
+
+    public static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 3000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!condition())
+        {
+            if (Environment.TickCount64 > deadline)
+            {
+                throw new TimeoutException("等待条件超时");
+            }
+
+            await Task.Delay(10);
+        }
     }
 
     /// <summary>发一条消息并推进到"该回已回"。</summary>

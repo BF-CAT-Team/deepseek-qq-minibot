@@ -54,7 +54,9 @@ public sealed class TriggerEngine
             return new TriggerOutcome(false, TriggerSource.None, ReplyDecision.Never, "连续多条无人接话，进入冷却");
         }
 
-        var meaningful = batch.Where(m => !m.IsSelf && !IsOnlyNoise(m.Content)).ToArray();
+        // 有可读 OCR 文字的纯图片消息也算“有内容”，这样 @图片 仍能触发必回；
+        // 但下面的关键词/叫名字/疑问句启发式只看人打的文本（OCR 文字不主动触发回复）。
+        var meaningful = batch.Where(m => !m.IsSelf && IsMeaningful(m, cfg.ImageOcrEnabled)).ToArray();
         if (meaningful.Length == 0)
         {
             return new TriggerOutcome(false, TriggerSource.None, ReplyDecision.Never, "纯表情/空内容");
@@ -80,9 +82,8 @@ public sealed class TriggerEngine
             return new TriggerOutcome(false, TriggerSource.None, ReplyDecision.Never, "重复刷屏");
         }
 
-        var last = meaningful[^1];
-        var text = last.Content;
-        var isQuestion = LooksLikeQuestion(text);
+        var lastTyped = meaningful.LastOrDefault(m => !IsOnlyNoise(m.Content));
+        var isQuestion = lastTyped is not null && LooksLikeQuestion(lastTyped.Content);
 
         // 2) 叫名字 —— 和 @ 同级，默认开启（trigger_by_name）。群里没人会每次都打 @。
         if (cfg.TriggerByName && NamedInBatch(meaningful, context.BotName))
@@ -100,7 +101,7 @@ public sealed class TriggerEngine
         {
             if (isQuestion)
             {
-                if (SomeoneAnsweredWithin(last, context, AnswerWindowSeconds))
+                if (SomeoneAnsweredWithin(lastTyped!, context, AnswerWindowSeconds))
                 {
                     return new TriggerOutcome(false, TriggerSource.Keyword, ReplyDecision.Never, "别人已在 10s 内回应");
                 }
@@ -117,7 +118,7 @@ public sealed class TriggerEngine
 
         if (isQuestion)
         {
-            if (SomeoneAnsweredWithin(last, context, QuestionWaitSeconds))
+            if (SomeoneAnsweredWithin(lastTyped!, context, QuestionWaitSeconds))
             {
                 return new TriggerOutcome(false, TriggerSource.Question, ReplyDecision.Never, "疑问句但已有人回答");
             }
@@ -220,6 +221,9 @@ public sealed class TriggerEngine
     }
 
     /// <summary>纯表情 / 纯标点 / 纯占位符（[表情]）→ 不值得回应，也不进对话。</summary>
+    public static bool IsMeaningful(IncomingMessage message, bool includeOcr = true) =>
+        !IsOnlyNoise(message.Content) || (includeOcr && !IsOnlyNoise(message.OcrText));
+
     public static bool IsOnlyNoise(string? content)
     {
         if (string.IsNullOrWhiteSpace(content))

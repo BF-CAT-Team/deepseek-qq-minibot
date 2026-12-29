@@ -2,6 +2,7 @@ using Bot.Core.Config;
 using Bot.Core.Domain;
 using Bot.Core.Memory;
 using Bot.Core.Text;
+using Bot.Core.Vision;
 
 namespace Bot.Core.Runtime;
 
@@ -16,6 +17,15 @@ public sealed record PromptFramework(
     IReadOnlyList<PromptFrameworkMessage> Summary,
     string SummaryTemplate);
 
+/// <summary>调参页只读查看的总结指令：按当前开关和此刻的全局状态实时生成。</summary>
+public sealed record SummaryPromptPreview(
+    string Instruction,
+    bool MoodEnabled,
+    bool SelfMemoryEnabled,
+    string Mood,
+    string SelfMemory,
+    DateTimeOffset GeneratedAt);
+
 /// <summary>
 /// 调参页的"提示词框架"生成器。
 /// <para>
@@ -28,12 +38,15 @@ public sealed class PromptFrameworkService
     private readonly ConfigService _config;
     private readonly PromptAssembler _assembler;
     private readonly TokenEstimator _estimator;
+    private readonly MindStateStore? _mind;
 
-    public PromptFrameworkService(ConfigService config, PromptAssembler assembler, TokenEstimator estimator)
+    public PromptFrameworkService(ConfigService config, PromptAssembler assembler, TokenEstimator estimator,
+        MindStateStore? mind = null)
     {
         _config = config;
         _assembler = assembler;
         _estimator = estimator;
+        _mind = mind;
     }
 
     public PromptFramework Build()
@@ -79,6 +92,7 @@ public sealed class PromptFrameworkService
             new[] { 1 },
             Array.Empty<string>());
 
+        var mindPreview = MindPrompt.Preview(_config.Raw.Mind);
         var prefix = _assembler.BuildPrefix(
             "preview",
             cfg,
@@ -86,7 +100,18 @@ public sealed class PromptFrameworkService
             ChatKind.Group,
             new[] { person },
             new[] { item },
-            "<上轮摘要>");
+            "<上轮摘要>",
+            mindPreview);
+        var summaryPrefix = _assembler.BuildPrefix(
+            "preview",
+            cfg,
+            persona,
+            ChatKind.Group,
+            new[] { person },
+            new[] { item },
+            "<上轮摘要>",
+            mindPreview,
+            includeTools: false);
 
         var tail = $"""
             【当前】<时间>｜回复：最多 {cfg.ReplyLength} 字
@@ -95,8 +120,16 @@ public sealed class PromptFrameworkService
             【消息】
             <群友A>：<本轮消息>
             """;
+        if (cfg.ImageOcrEnabled)
+        {
+            tail += $"\n<群友B>：<消息>\n{ImageTextProcessor.PromptLabel}\n<图片里的文字，最多 {cfg.ImageOcrMaxChars} 字，超出截断>";
+        }
 
-        var template = SummaryParser.Template;
+        var template = SummaryParser.BuildInstruction(
+            _config.Raw.Mind.MoodEnabled,
+            _config.Raw.Mind.SelfMemoryEnabled,
+            new MindSnapshot("<当前心情>", 0, null, "<首次总结后生成>", null, 0),
+            _config.Raw.Mind.EffectiveSelfMemoryLimit);
 
         var coldStart = new[]
         {
@@ -106,7 +139,7 @@ public sealed class PromptFrameworkService
 
         var summary = new[]
         {
-            Message("system", prefix.Text),
+            Message("system", summaryPrefix.Text),
             Message("user", "<历史：用户消息>"),
             Message("assistant", "<历史：机器人回复>"),
             Message("user", template),
@@ -117,4 +150,22 @@ public sealed class PromptFrameworkService
 
     private PromptFrameworkMessage Message(string role, string content) =>
         new(role, content, _estimator.EstimateMessages(new[] { content }));
+
+    /// <summary>
+    /// 与运行时会话结束时的最后一条总结指令一致，但绝不写库、不创建会话、不调用模型。
+    /// </summary>
+    public SummaryPromptPreview BuildSummaryPrompt(DateTimeOffset? now = null)
+    {
+        var generatedAt = now ?? DateTimeOffset.UtcNow;
+        var settings = _config.Raw.Mind;
+        var snapshot = _mind?.Snapshot(generatedAt)
+                       ?? new MindSnapshot("普通", 0, null, string.Empty, null, 0);
+        return new SummaryPromptPreview(
+            SummaryParser.BuildInstruction(settings.MoodEnabled, settings.SelfMemoryEnabled, snapshot, settings.EffectiveSelfMemoryLimit),
+            settings.MoodEnabled,
+            settings.SelfMemoryEnabled,
+            snapshot.Mood,
+            settings.SelfMemoryEnabled ? snapshot.SelfMemory : string.Empty,
+            generatedAt);
+    }
 }

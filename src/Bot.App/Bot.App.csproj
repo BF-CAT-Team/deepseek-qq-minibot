@@ -2,7 +2,8 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <!-- Windows.Media.Ocr 需要 WinRT 投影；19041 = Windows 10 2004，低于项目最低支持的 Windows 10/11。 -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <RootNamespace>Bot.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -15,6 +16,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Bot.Core\Bot.Core.csproj" />
     <ProjectReference Include="..\Bot.QQ\Bot.QQ.csproj" />
+    <ProjectReference Include="..\Bot.SnowLuma\Bot.SnowLuma.csproj" />
   </ItemGroup>
 
 </Project>

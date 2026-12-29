@@ -37,9 +37,9 @@ public sealed class PromptTests
             Array.Empty<PersonRow>(), Array.Empty<EventRow>(), null);
 
         Assert.Contains("回复字数：30 字内", prefix.Text);
-        Assert.Contains("对于无害的要求，尽可能在满足要求的条件下进行回复", prefix.Text);
-        Assert.Contains("对于负面的要求，可以委婉的拒绝", prefix.Text);
+        Assert.DoesNotContain("尽可能在满足要求", prefix.Text);
         Assert.Contains("想点名谁就称呼其名字，没有名字就用群友", prefix.Text);
+        Assert.Contains("【立场】", prefix.Text);
 
         var tail = assembler.BuildTail(new PromptTailContext(
             "c1", "本地测试群", ChatKind.Group, DateTimeOffset.Now,
@@ -172,6 +172,9 @@ public sealed class PromptTests
         Assert.Contains(PromptAssembler.EventHeader, system);
         Assert.Contains("<名字>", system);
         Assert.Contains("<上轮摘要>", system);
+        Assert.Contains("【此刻】", system);
+        Assert.Contains("心情：<当前心情>", system);
+        Assert.Contains("【专属记忆】", system);
 
         var tail = framework.ColdStart[1].Content;
         Assert.Contains("【当前】<时间>", tail);
@@ -180,7 +183,10 @@ public sealed class PromptTests
 
         Assert.Equal("system", framework.Summary[0].Role);
         Assert.Equal("user", framework.Summary[^1].Role);
-        Assert.Equal(SummaryParser.Template, framework.Summary[^1].Content);
+        Assert.Equal(
+            SummaryParser.BuildInstruction(true, true,
+                new MindSnapshot("<当前心情>", 0, null, "<首次总结后生成>", null, 0)),
+            framework.Summary[^1].Content);
     }
 
     [Fact]

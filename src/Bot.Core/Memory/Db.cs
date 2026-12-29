@@ -39,7 +39,8 @@ public sealed record EventRow(
     long CreatedAt,
     long? ArchivedAt,
     IReadOnlyList<int> PersonIds,
-    IReadOnlyList<string> Keywords);
+    IReadOnlyList<string> Keywords,
+    string EventKind = EventKinds.Trivia);
 
 public sealed record RequestLogRow(
     string RequestId,
@@ -72,20 +73,24 @@ public sealed class Db : IDisposable
 {
     private readonly string _connectionString;
 
-    public Db(string path)
+    public Db(string path, bool readOnly = false)
     {
         Path = path;
-        var directory = System.IO.Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(directory))
+        ReadOnly = readOnly;
+        if (!readOnly)
         {
-            Directory.CreateDirectory(directory);
+            var directory = System.IO.Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
         }
 
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = path,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
+            Cache = readOnly ? SqliteCacheMode.Private : SqliteCacheMode.Shared,
             Pooling = true,
             ForeignKeys = true,
             DefaultTimeout = 10,
@@ -93,6 +98,8 @@ public sealed class Db : IDisposable
     }
 
     public string Path { get; }
+
+    public bool ReadOnly { get; }
 
     public SqliteConnection Open()
     {
@@ -117,6 +124,28 @@ public sealed class Db : IDisposable
         {
             ddl.CommandText = Schema.Ddl;
             ddl.ExecuteNonQuery();
+        }
+
+        // v4：事件区分琐事/重要。已有事件全部按用户确认迁移为「琐事」；只补一次列，不覆盖之后的改类。
+        if (!HasColumn("event", "event_kind"))
+        {
+            Exec("ALTER TABLE event ADD COLUMN event_kind TEXT NOT NULL DEFAULT 'trivia'");
+        }
+
+        // v6：联网搜索改成“独立总结子对话 + 把摘要注入主对话尾部”。旧库的 tool_trace 补列，旧记录保持可读。
+        foreach (var (column, ddl) in new[]
+                 {
+                     ("attempt", "INTEGER NOT NULL DEFAULT 1"),
+                     ("summary_prompt", "TEXT"),
+                     ("summary_text", "TEXT"),
+                     ("injected_block", "TEXT"),
+                     ("usage_json", "TEXT"),
+                 })
+        {
+            if (!HasColumn("tool_trace", column))
+            {
+                Exec($"ALTER TABLE tool_trace ADD COLUMN {column} {ddl}");
+            }
         }
 
         // FTS5 external content 表首次建库后必须 rebuild 一次（文档 3.6 实现注记）。
@@ -158,6 +187,10 @@ public sealed class Db : IDisposable
         var result = command.ExecuteScalar();
         return result is null or DBNull ? 0 : Convert.ToDouble(result);
     }
+
+    public bool HasColumn(string table, string column) =>
+        Query($"PRAGMA table_info({table})", reader => reader.GetString(1))
+            .Contains(column, StringComparer.Ordinal);
 
     public string? ScalarString(string sql, params (string Name, object? Value)[] args)
     {

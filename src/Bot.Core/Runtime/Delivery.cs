@@ -76,6 +76,23 @@ public static partial class Delivery
         return trimmed.Trim();
     }
 
+    /// <summary>
+    /// 发送前的气泡收尾：气泡被真正切成多条后，去掉末尾连续的中文句号与分号。
+    /// <para>只去 「。」「；」「;」，感叹号、问号、省略号、逗号等一律保留；
+    /// 整条只有标点时原样返回，避免发出空气泡。</para>
+    /// <para>只在发送时调用；<see cref="ReplyPlan.Bubbles"/>、会话历史与表情包匹配都用未处理的原文。</para>
+    /// </summary>
+    public static string StripBubbleTail(string bubble)
+    {
+        var end = bubble.Length;
+        while (end > 0 && bubble[end - 1] is '。' or '；' or ';')
+        {
+            end--;
+        }
+
+        return end > 0 ? bubble[..end] : bubble;
+    }
+
     /// <summary>拟人延迟：0.6 + 0.02×字数 秒，再叠加 ±30% 抖动（文档 3.5.4 第 2 条）。</summary>
     public static TimeSpan TypingDelay(string firstBubble, EffectiveConfig cfg, Func<double>? random = null)
     {

@@ -8,7 +8,7 @@ namespace Bot.QQ;
 /// <para>能力声明为"能收到全量群消息"，因此关键词触发、疑问句触发、漂移检测都能在这里验证；
 /// 换成官方适配器后这些路径会自动被网关能力约束降级。</para>
 /// </summary>
-public sealed class MockChatAdapter : IChatAdapter
+public sealed class MockChatAdapter : IChatAdapter, IInboundImageSource
 {
     private readonly List<OutgoingMessage> _sent = new();
     private readonly object _gate = new();
@@ -50,6 +50,9 @@ public sealed class MockChatAdapter : IChatAdapter
 
     public event Func<IncomingMessage, Task>? MessageReceived;
 
+    /// <summary>自动化测试可注入的图片字节；未设置时按“取不到图”处理。</summary>
+    public Func<IncomingImage, CancellationToken, Task<byte[]?>>? ImageLoader { get; set; }
+
     public IReadOnlyList<OutgoingMessage> Sent
     {
         get
@@ -82,6 +85,9 @@ public sealed class MockChatAdapter : IChatAdapter
 
         return Task.CompletedTask;
     }
+
+    public Task<byte[]?> LoadImageAsync(IncomingImage image, CancellationToken cancellationToken) =>
+        ImageLoader is null ? Task.FromResult<byte[]?>(null) : ImageLoader(image, cancellationToken);
 
     /// <summary>模拟一条入站消息（本地调试 / 自动化测试用）。</summary>
     public async Task InjectAsync(IncomingMessage message)

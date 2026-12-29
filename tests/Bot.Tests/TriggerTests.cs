@@ -201,4 +201,45 @@ public sealed class TriggerTests
         Assert.False(outcome.Triggered);
         Assert.Contains("冷却", outcome.Reason);
     }
+
+    [Fact]
+    public void Ocr_only_image_message_IsMeaningful_ForAtMention()
+    {
+        var image = Msg("", mentions: true);
+        image.OcrText = "会议改到下午三点";
+
+        var outcome = Engine().EvaluateBatch(new[] { image }, Ctx(false, image),
+            Config("""{"image_ocr_enabled": true}"""));
+
+        Assert.True(outcome.Triggered);
+        Assert.Equal(TriggerSource.Mention, outcome.Source);
+        Assert.Equal(ReplyDecision.Must, outcome.Decision);
+    }
+
+    [Fact]
+    public void Ocr_text_does_not_drive_keyword_or_question_trigger()
+    {
+        var cfg = Config("""{"image_ocr_enabled": true, "trigger_keywords": ["火锅"], "reply_probability": 1, "question_reply_probability": 1}""");
+        var image = Msg("");
+        image.OcrText = "火锅店几点关门？";
+
+        var outcome = Engine(alwaysReply: true).EvaluateBatch(new[] { image }, Ctx(true, image), cfg);
+
+        Assert.False(outcome.Triggered);
+    }
+
+    [Fact]
+    public void Ocr_only_message_after_typed_question_does_not_hide_the_question()
+    {
+        // 最后一条是纯图 OCR 消息时，疑问句启发式仍应看最后一条“人打的文字”。
+        var cfg = Config("""{"image_ocr_enabled": true, "question_reply_probability": 1, "reply_probability": 0}""");
+        var question = Msg("明天几点集合？", secondsAgo: 1);
+        var image = Msg("", secondsAgo: 0);
+        image.OcrText = "截图里是时间表";
+
+        var outcome = Engine(alwaysReply: true).EvaluateBatch(new[] { question, image }, Ctx(true, question, image), cfg);
+
+        Assert.True(outcome.Triggered);
+        Assert.Equal(TriggerSource.Question, outcome.Source);
+    }
 }

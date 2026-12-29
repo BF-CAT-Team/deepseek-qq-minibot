@@ -9,6 +9,39 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Bot.Core.Memory;
 
+/// <summary>事件保留类型：琐事按年龄归档，重要不自动归档。</summary>
+public static class EventKinds
+{
+    public const string Trivia = "trivia";
+    public const string Important = "important";
+
+    public static bool TryParse(string? value, out string kind)
+    {
+        var text = (value ?? string.Empty).Trim().ToLowerInvariant();
+        return text switch
+        {
+            "trivia" or "琐事" or "日常" or "minor" => Set(Trivia, out kind),
+            "important" or "重要" or "重要事项" => Set(Important, out kind),
+            _ => Fail(out kind),
+        };
+    }
+
+    private static bool Set(string value, out string kind)
+    {
+        kind = value;
+        return true;
+    }
+
+    private static bool Fail(out string kind)
+    {
+        kind = Trivia;
+        return false;
+    }
+
+    public static string Label(string? kind) =>
+        string.Equals(kind, Important, StringComparison.OrdinalIgnoreCase) ? "重要" : "琐事";
+}
+
 /// <summary>待入库的事件。字段长度由调用方先按配置截断。</summary>
 public sealed record EventDraft(
     string TimeText,
@@ -19,23 +52,18 @@ public sealed record EventDraft(
     IReadOnlyList<int> PersonIds,
     int Importance = 3,
     bool Pinned = false,
-    string LocationLabel = "");
+    string LocationLabel = "",
+    string EventKind = EventKinds.Trivia);
 
 public sealed record RetrievedEvent(EventRow Event, double Score, double KeywordNorm, double PersonNorm, double LocationScore);
 
 public sealed class EventStore
 {
-    private const string SelectColumns = """
-        e.event_id, e.time_text, e.time_norm, e.location, e.location_label, e.detail, e.importance, e.pinned, e.status,
-        e.last_used_at, e.injected_count, e.content_hash, e.created_at, e.archived_at,
-        COALESCE((SELECT GROUP_CONCAT(word, char(31)) FROM event_keyword k WHERE k.event_id=e.event_id), '') AS words,
-        COALESCE((SELECT GROUP_CONCAT(person_id, ',') FROM event_person p WHERE p.event_id=e.event_id), '') AS persons
-        """;
-
     private readonly Db _db;
     private readonly IClock _clock;
     private readonly MemoryOpLog _opLog;
     private readonly ILogger<EventStore> _log;
+    private readonly string _selectColumns;
 
     public EventStore(Db db, IClock clock, MemoryOpLog opLog, ILogger<EventStore>? log = null)
     {
@@ -43,6 +71,14 @@ public sealed class EventStore
         _clock = clock;
         _opLog = opLog;
         _log = log ?? NullLogger<EventStore>.Instance;
+        // 跨来源的另一份库按要求保持只读，可能还是 v3（没有 event_kind）：只读时按琐事展示，不迁移它。
+        var kindColumn = _db.HasColumn("event", "event_kind") ? "e.event_kind" : "'trivia'";
+        _selectColumns = $"""
+            e.event_id, e.time_text, e.time_norm, e.location, e.location_label, e.detail, e.importance, e.pinned, e.status,
+            e.last_used_at, e.injected_count, e.content_hash, e.created_at, e.archived_at, {kindColumn} AS event_kind,
+            COALESCE((SELECT GROUP_CONCAT(word, char(31)) FROM event_keyword k WHERE k.event_id=e.event_id), '') AS words,
+            COALESCE((SELECT GROUP_CONCAT(person_id, ',') FROM event_person p WHERE p.event_id=e.event_id), '') AS persons
+            """;
     }
 
     /// <summary>
@@ -55,7 +91,7 @@ public sealed class EventStore
     public IReadOnlyList<EventRow> LoadActive(string chatId, int limit = 5000)
     {
         var sql = $"""
-            SELECT {SelectColumns} FROM event e
+            SELECT {_selectColumns} FROM event e
             WHERE e.status='active' AND (e.location='' OR e.location=@c)
             ORDER BY e.event_id DESC LIMIT @n
             """;
@@ -83,6 +119,17 @@ public sealed class EventStore
         status is null
             ? Load("1=1", limit)
             : Load("e.status=@s", limit, ("@s", status));
+
+    /// <summary>只读合并视图用：另一库的事件全部取回后在应用层按人物关联过滤，不跨库 JOIN。</summary>
+    public IReadOnlyList<EventRow> LoadAllForView(int limit = 100_000) =>
+        _db.Query(
+            $"SELECT {_selectColumns} FROM event e ORDER BY e.event_id DESC LIMIT @n",
+            MapRow, ("@n", limit));
+
+    public IReadOnlyList<EventRow> LoadActiveForView(int limit = 5000) =>
+        _db.Query(
+            $"SELECT {_selectColumns} FROM event e WHERE e.status='active' ORDER BY e.event_id DESC LIMIT @n",
+            MapRow, ("@n", limit));
 
     /// <summary>看板分页：最新的在前。<paramref name="query"/> 非空时走 FTS（不足 3 字退回 LIKE）。</summary>
     public IReadOnlyList<EventRow> Page(string? query, int offset, int limit)
@@ -168,9 +215,9 @@ public sealed class EventStore
                 insert.Transaction = transaction;
                 insert.CommandText =
                     """
-                    INSERT INTO event(time_text, time_norm, location, location_label, detail, importance, pinned, status,
-                                      last_used_at, injected_count, content_hash, created_at)
-                    VALUES(@tt, @tn, @loc, @locLabel, @detail, @imp, @pin, 'active', NULL, 0, @hash, @now)
+                    INSERT INTO event(time_text, time_norm, location, location_label, detail, importance, event_kind,
+                                      pinned, status, last_used_at, injected_count, content_hash, created_at)
+                    VALUES(@tt, @tn, @loc, @locLabel, @detail, @imp, @kind, @pin, 'active', NULL, 0, @hash, @now)
                     RETURNING event_id
                     """;
                 insert.Parameters.AddWithValue("@tt", draft.TimeText);
@@ -179,6 +226,8 @@ public sealed class EventStore
                 insert.Parameters.AddWithValue("@locLabel", draft.LocationLabel);
                 insert.Parameters.AddWithValue("@detail", draft.Detail);
                 insert.Parameters.AddWithValue("@imp", draft.Importance);
+                insert.Parameters.AddWithValue("@kind",
+                    EventKinds.TryParse(draft.EventKind, out var kind) ? kind : EventKinds.Trivia);
                 insert.Parameters.AddWithValue("@pin", draft.Pinned ? 1 : 0);
                 insert.Parameters.AddWithValue("@hash", hash);
                 insert.Parameters.AddWithValue("@now", now);
@@ -241,17 +290,20 @@ public sealed class EventStore
         return count;
     }
 
-    /// <summary>归档而非删除：超 ttl 未被注入、非置顶、importance ≤ 3 → archived。</summary>
+    /// <summary>
+    /// 归档而非删除：仅琐事。按创建时间算年龄，故意不看 last_used_at——
+    /// 已被使用过也不能延长琐事的保留期。重要事项和置顶事项永不自动归档。
+    /// </summary>
     public int ArchiveStale(int ttlDays)
     {
         var cutoff = TimeUtil.Unix(_clock.UtcNow) - (ttlDays * 86400L);
         return _db.Exec(
             """
             UPDATE event SET status='archived', archived_at=@now
-            WHERE status='active' AND pinned=0 AND importance<=3
-              AND COALESCE(last_used_at, created_at) < @cutoff
+            WHERE status='active' AND pinned=0 AND event_kind='trivia'
+              AND created_at < @cutoff
             """,
-            ("@now", TimeUtil.NowUnix()),
+            ("@now", TimeUtil.Unix(_clock.UtcNow)),
             ("@cutoff", cutoff));
     }
 
@@ -260,8 +312,45 @@ public sealed class EventStore
     {
         var cutoff = TimeUtil.Unix(_clock.UtcNow) - (purgeDays * 86400L);
         return _db.Exec(
-            "DELETE FROM event WHERE status='archived' AND archived_at IS NOT NULL AND archived_at < @cutoff",
+            """
+            DELETE FROM event WHERE status='archived' AND event_kind='trivia'
+              AND archived_at IS NOT NULL AND archived_at < @cutoff
+            """,
             ("@cutoff", cutoff));
+    }
+
+    /// <summary>
+    /// 手动改类型。改为重要会立刻恢复已归档事件；改为琐事不会立刻归档，
+    /// 由下一次归档扫描按创建时间判断（保留“先改类、再按计划清理”的语义）。
+    /// </summary>
+    public bool SetKind(long eventId, string kind)
+    {
+        if (!EventKinds.TryParse(kind, out var normalized))
+        {
+            throw new ArgumentException("事件类型只能是 trivia 或 important", nameof(kind));
+        }
+
+        var before = GetById(eventId);
+        if (before is null)
+        {
+            return false;
+        }
+
+        _db.Exec(
+            """
+            UPDATE event
+            SET event_kind=@kind,
+                status=CASE WHEN @kind='important' AND status='archived' THEN 'active' ELSE status END,
+                archived_at=CASE WHEN @kind='important' AND status='archived' THEN NULL ELSE archived_at END
+            WHERE event_id=@id
+            """,
+            ("@kind", normalized),
+            ("@id", eventId));
+        var batch = "kind:" + Guid.NewGuid().ToString("N")[..12];
+        _opLog.Append(batch, "update", "event", eventId,
+            MemoryOpLog.EventSnapshot(before), null, "manual");
+        _log.LogInformation("事件 {EventId} 类型改为 {Kind}", eventId, EventKinds.Label(normalized));
+        return true;
     }
 
     /// <summary>被显式检索命中一次即复活。</summary>
@@ -318,22 +407,22 @@ public sealed class EventStore
     private IReadOnlyList<EventRow> LoadPage(string where, int offset, int limit,
         params (string Name, object? Value)[] args)
     {
-        var sql = $"SELECT {SelectColumns} FROM event e WHERE {where} ORDER BY e.event_id DESC LIMIT @n OFFSET @o";
+        var sql = $"SELECT {_selectColumns} FROM event e WHERE {where} ORDER BY e.event_id DESC LIMIT @n OFFSET @o";
         var all = args.Append(("@n", (object?)limit)).Append(("@o", (object?)offset)).ToArray();
         return _db.Query(sql, MapRow, all);
     }
 
     private IReadOnlyList<EventRow> Load(string where, int limit, params (string Name, object? Value)[] args)
     {
-        var sql = $"SELECT {SelectColumns} FROM event e WHERE {where} ORDER BY e.event_id ASC LIMIT @n";
+        var sql = $"SELECT {_selectColumns} FROM event e WHERE {where} ORDER BY e.event_id ASC LIMIT @n";
         var all = args.Append(("@n", (object?)limit)).ToArray();
         return _db.Query(sql, MapRow, all);
     }
 
     private static EventRow MapRow(SqliteDataReader reader)
     {
-        var wordsRaw = reader.GetString(14);
-        var personsRaw = reader.GetString(15);
+        var wordsRaw = reader.GetString(15);
+        var personsRaw = reader.GetString(16);
         var personIds = personsRaw.Length == 0
             ? Array.Empty<int>()
             : personsRaw.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
@@ -357,7 +446,8 @@ public sealed class EventStore
             reader.GetInt64(12),
             reader.IsDBNull(13) ? null : reader.GetInt64(13),
             personIds,
-            words);
+            words,
+            reader.GetString(14));
     }
 }
 
@@ -386,6 +476,16 @@ public sealed class RetrievalService
         EffectiveConfig cfg)
     {
         var events = _store.LoadActive(chatId);
+        return RetrieveFromCandidates(chatId, events, queryText, personIds, cfg);
+    }
+
+    /// <summary>
+    /// 对已经合并好的候选事件做原来的归一化评分。跨来源读取时由上层先把另一库的关联事件换成
+    /// 与当前库不冲突的临时编号和当前人物编号，再交到这里，避免两套自增 ID 对不上。
+    /// </summary>
+    public IReadOnlyList<RetrievedEvent> RetrieveFromCandidates(string chatId, IReadOnlyList<EventRow> events,
+        string queryText, IReadOnlyList<int> personIds, EffectiveConfig cfg)
+    {
         if (events.Count == 0)
         {
             return Array.Empty<RetrievedEvent>();
