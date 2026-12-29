@@ -35,7 +35,7 @@ public static class ParamRegistry
     public const string CatDialogue = "对话与输出";
     public const string CatTools = "工具";
     public const string CatSticker = "表情包";
-    public const string CatVision = "图片 OCR";
+    public const string CatVision = "图片识别";
     public const string CatOps = "运维";
     public const string CatRuntime = "运行时";
 
@@ -153,19 +153,55 @@ public static class ParamRegistry
             "全量模式下这一轮没有可被动回复的 msg_id（主动接话 / 消息超过 5 分钟）时，是否允许按主动消息发送；关掉=这种场景不发",
             JsonValue.Create(true)),
 
-        // ---------------- 图片 OCR ----------------
-        new("image_ocr_enabled", ParamType.Bool, CatVision,
-            "可选的入站图片 OCR：把图片里的文字识别出来注入对话（默认关闭）。识别失败/空结果/超时/纯图无可读文字时，一律按没有收到图片处理；图片本身不进 prompt。",
-            JsonValue.Create(false)),
+        // ---------------- 图片识别 ----------------
+        new("image_recognition_mode", ParamType.String, CatVision,
+            "图片识别方式：off=关闭；ocr=本机 Windows OCR（读图片里的文字；无 OCR 精简版不可用）；ds=DeepSeek 识图（概括图片/表情包内容，并写入会话）。同一时间只启用一种；ds 模式只识别真正进入对话的图片（回复、背景或环境历史用到的图片；@/回复机器人的纯图会直接识图），不进入对话的图片不会调用 API。识别失败/超时/空结果一律按没有图片处理；摘要只进动态尾部/历史，不进冻结前缀。",
+            JsonValue.Create("off"), Choices: new[] { "off", "ocr", "ds" }),
         new("image_ocr_max_chars", ParamType.Int, CatVision,
-            "每张图片 OCR 文字上限（字符，规范化后计数）；超出截断并加“已截断”标记",
+            "【OCR 模式】每张图片 OCR 文字上限（字符，规范化后计数）；超出截断并加“已截断”标记",
             JsonValue.Create(300), 20, 1000),
         new("image_ocr_max_images", ParamType.Int, CatVision,
-            "每条消息最多识别几张图片（超出部分忽略）",
+            "【OCR 模式】每条消息最多识别几张图片（超出部分忽略）",
             JsonValue.Create(1), 1, 4),
         new("image_ocr_timeout_ms", ParamType.Int, CatVision,
-            "单条消息的图片下载+OCR 超时（毫秒）；超时按没有图片处理",
+            "【OCR 模式】单条消息的图片下载+OCR 超时（毫秒）；超时按没有图片处理",
             JsonValue.Create(4000), 500, 15000),
+        new("image_ds_model", ParamType.String, CatVision,
+            "【DS 模式】识图模型；需要支持图片输入的模型（官方 deepseek-flash 支持，deepseek-v4-pro 不支持）。空=deepseek-flash",
+            JsonValue.Create("deepseek-flash")),
+        new("image_ds_max_chars", ParamType.Int, CatVision,
+            "【DS 模式】每张图片识图摘要的最大字数（提示词约束 + 程序硬截断）；默认 30，超出加“已截断”标记",
+            JsonValue.Create(30), 10, 200),
+        new("image_ds_detail", ParamType.String, CatVision,
+            "【DS 模式】图片细节级别：low=缩到 512×512（更省 token，默认）；original=保留原图（每张最多约 1024 token）",
+            JsonValue.Create("low"), Choices: new[] { "low", "original" }),
+        new("image_ds_max_images", ParamType.Int, CatVision,
+            "【DS 模式】每条消息最多识别几张图片（超出部分忽略）",
+            JsonValue.Create(1), 1, 4),
+        new("image_ds_timeout_ms", ParamType.Int, CatVision,
+            "【DS 模式】单条消息的图片下载+识图超时（毫秒）；超时按没有图片处理",
+            JsonValue.Create(12000), 3000, 30000),
+        new("image_ds_daily_max_calls", ParamType.Int, CatVision,
+            "【DS 模式】每天最多真正调用多少次 DS 识图（命中间缓存不计；0=不限）",
+            JsonValue.Create(0), 0, 100000),
+        new("image_ds_prompt", ParamType.String, CatVision,
+            "【DS 模式】自定义识图提示词；空=内置默认。可用 {max_chars} 占位符代表字数上限；修改后缓存按新档位重新计算",
+            JsonValue.Create("")),
+        new("image_cache_enabled", ParamType.Bool, CatVision,
+            "【DS 模式】按「图片内容哈希 + 参数档位」缓存识图摘要；同一张图再次出现直接复用，不再调用 API（OCR 模式不写缓存）",
+            JsonValue.Create(true)),
+        new("image_cache_ttl_days", ParamType.Int, CatVision,
+            "识图缓存自最近一次命中起多少天未被使用即过期（0=不过期）；清理缓存或过期时会同时删除对应预览图片",
+            JsonValue.Create(30), 0, 365),
+        new("image_cache_max_entries", ParamType.Int, CatVision,
+            "识图缓存最多保留多少条（超出后按最久未命中优先淘汰）",
+            JsonValue.Create(2000), 100, 100000),
+        new("image_cache_max_mb", ParamType.Int, CatVision,
+            "识图缓存预览图片占用的总大小上限（MB）；超出后按最久未命中优先淘汰并删除图片文件",
+            JsonValue.Create(200), 10, 10000),
+        new("image_cache_store_image", ParamType.Bool, CatVision,
+            "缓存时保存预览图片文件（方便「识图」页面查看与调试）；关闭=只保存摘要与指纹，不落盘图片",
+            JsonValue.Create(true)),
 
         // ---------------- 运维 ----------------
         new("archive_job_time", ParamType.TimeOfDay, CatOps, "每日归档扫描时刻 HH:mm", JsonValue.Create("04:00")),

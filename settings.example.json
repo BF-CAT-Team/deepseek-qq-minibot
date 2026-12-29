@@ -1,0 +1,37 @@
+{
+  "preset": "balanced",
+  "parameters": {},
+  "llm": {
+    "baseUrl": "https://api.deepseek.com",
+    "apiKey": "sk-your-key-here",
+    "timeoutSeconds": 30,
+    "maxOutputTokens": 512
+  },
+  "qq": {
+    "adapter": "mock",
+    "appId": "your-app-id",
+    "secret": "your-app-secret",
+    "botToken": "",
+    "sandbox": false
+  },
+  "persona": {
+    "botName": "小助手",
+    "persona": "二十多岁，话不多但接得住梗；对熟人放松，对生人客气；偶尔用语气词，不用客服腔，不主动说教。",
+    "extraRules": "",
+    "rules": "",
+    "stanceEnabled": true,
+    "stanceMode": "balanced",
+    "stanceCustom": ""
+  },
+  "mind": {
+    "moodEnabled": true,
+    "selfMemoryEnabled": true,
+    "selfMemoryLimit": 300
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "openBrowserOnStart": true
+  },
+  "chats": {}
+}

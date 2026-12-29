@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- 不含 OCR 的精简框架依赖版：不引用 Windows SDK WinRT 投影（Windows.Media.Ocr），
+         所以目标框架用不带平台版本的 net10.0-windows，发布体积明显小于含 OCR 的精简版。 -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>Bot.App</RootNamespace>
+    <AssemblyName>Bot.App</AssemblyName>
+    <StartupObject>Bot.App.Program</StartupObject>
+    <ApplicationManifest>..\Bot.App\app.manifest</ApplicationManifest>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);NO_OCR</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 复用主程序源码，只排除依赖 WinRT 的 WindowsOcrEngine；NO_OCR 下 BotHost/Program 使用占位实现。 -->
+    <Compile Include="..\Bot.App\*.cs" Exclude="..\Bot.App\WindowsOcrEngine.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Bot.Core\Bot.Core.csproj" />
+    <ProjectReference Include="..\Bot.QQ\Bot.QQ.csproj" />
+    <ProjectReference Include="..\Bot.SnowLuma\Bot.SnowLuma.csproj" />
+  </ItemGroup>
+
+</Project>

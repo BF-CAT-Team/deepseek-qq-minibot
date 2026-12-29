@@ -47,6 +47,9 @@ public sealed record ToolTraceEntry(
     string FinalReply,
     long CreatedAt);
 
+/// <summary>费用统计用：一条真正执行过的联网搜索的分段用量与时间。</summary>
+public sealed record SearchTraceUsageRow(long CreatedAt, string Status, int Attempt, string? UsageJson);
+
 /// <summary>数据库/网页展示用的工具调用记录。</summary>
 public sealed record ToolTraceRow(
     long Id,
@@ -131,6 +134,31 @@ public sealed class ToolTraceStore
               AND status IN ('success', 'empty', 'failed', 'summary_failed')
             """,
             ("@s", sessionId));
+
+    /// <summary>某个时间点之后真正执行过的联网搜索次数（全局）。</summary>
+    public long CountSearchCallsSince(long sinceUnix) =>
+        _db.ScalarLong(
+            """
+            SELECT COUNT(*) FROM tool_trace
+            WHERE created_at >= @since
+              AND status IN ('success', 'empty', 'failed', 'summary_failed')
+            """,
+            ("@since", sinceUnix));
+
+    /// <summary>费用统计用：真正执行过的联网搜索及其分段用量 JSON。</summary>
+    public IReadOnlyList<SearchTraceUsageRow> ListSearchUsageRows() =>
+        _db.Query(
+            """
+            SELECT created_at, status, attempt, usage_json
+            FROM tool_trace
+            WHERE status IN ('success', 'empty', 'failed', 'summary_failed')
+            ORDER BY id
+            """,
+            reader => new SearchTraceUsageRow(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetInt32(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3)));
 
     /// <summary>会话详情用：只返回发生过工具调用/格式错误的记录；旧的 not_called 行不展示。</summary>
     public IReadOnlyList<ToolTraceRow> BySession(string sessionId, int limit = 200) =>

@@ -95,6 +95,12 @@ public static class WebPage
   .sticker-preview{max-width:180px;max-height:180px;border-radius:8px;border:1px solid var(--line);background:#0d1116;display:none;margin-top:6px}
   .sticker-msg{max-width:150px;max-height:150px;border-radius:8px;border:1px solid var(--line);vertical-align:middle;margin-left:4px}
   .sticker-actions button{padding:2px 8px;font-size:12px;margin:0 2px 2px 0}
+  .vision-detail-img{max-width:100%;max-height:420px;border:1px solid var(--line);border-radius:8px;background:#0d1116;display:block;margin-bottom:8px}
+  .vision-summary-box{background:#0d1116;border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0;white-space:pre-wrap;word-break:break-word}
+  .vision-meta{font-size:12px;color:var(--dim);line-height:1.9;word-break:break-all}
+  .vision-meta b{color:var(--text);font-weight:500}
+  .vision-actions{display:flex;gap:6px;flex-wrap:wrap}
+  .vision-actions button{padding:2px 8px;font-size:12px}
 </style>
 </head>
 <body>
@@ -120,6 +126,7 @@ public static class WebPage
   <button data-tab="memory">记忆</button>
   <button data-tab="sim">本地试聊</button>
   <button data-tab="sticker">表情包</button>
+  <button data-tab="vision">识图</button>
 </nav>
 <main>
   <section id="tab-connect" class="active">
@@ -299,7 +306,7 @@ public static class WebPage
     </div>
     <div class="card">
       <h2>参数（改动「破坏缓存」项后会在下次空闲时自动重建会话）</h2>
-      <div class="hint" id="ocrStatus" style="margin-top:0"></div>
+      <div class="hint" style="margin-top:0">图片识别参数已移到「识图」页的「识图设置」，表情包参数在「表情包」页的全局设置里修改。</div>
       <div id="params"></div>
     </div>
     <button class="primary" onclick="saveParams()">保存参数</button>
@@ -437,6 +444,90 @@ public static class WebPage
       <div class="hint">「概率不过」= 命中了但骰子没过；「无 msg_id」= 没有可被动回复的消息且主动发送已关闭；「失败」= 上传或发送被 QQ 拒绝，看日志。</div>
     </div>
   </section>
+
+  <section id="tab-vision">
+    <div class="card">
+      <h2>识图状态</h2>
+      <div class="statuspanel">
+        <div class="statusline"><span class="dot" id="visionDot"></span><strong id="visionModeText">读取中…</strong><span class="tag" id="visionEngineTag"></span></div>
+        <div class="hint" id="visionEngineHint" style="margin:5px 0 0"></div>
+        <div class="hint" id="visionSettingsHint" style="margin:4px 0 0"></div>
+      </div>
+      <div class="statgrid" id="visionStats"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+        <button class="ghost" onclick="refreshVision()">刷新</button>
+        <button class="ghost" onclick="cleanupVisionCache()">清理过期/超限</button>
+        <button class="ghost" style="color:var(--err)" onclick="clearVisionCache()">清空全部缓存</button>
+        <span class="hint" id="visionCleanupHint" style="margin:0"></span>
+      </div>
+      <div class="hint">识别方式与参数在下方「识图设置」中修改：off=关闭 / ocr=本地 OCR / ds=DeepSeek 识图。ds 模式只识别真正进入对话的图片（回复、背景或环境历史用到的图片；@/回复机器人的纯图会直接识图），不进入对话的图片不会调用 API，以免浪费 token；OCR 模式不写缓存。</div>
+    </div>
+
+    <div class="card">
+      <h2>识图设置</h2>
+      <div class="hint" style="margin-top:0">原「调参 → 图片识别」分组已整组移到这里。选择 <code>image_recognition_mode</code> 可在 off / ocr / ds 间切换，其余 OCR、DeepSeek 识图与缓存参数都在这里；改动后点保存即可生效（仍支持按群覆盖）。</div>
+      <div id="visionParams" style="margin-top:6px"><div class="hint">读取中…</div></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+        <button class="primary" onclick="saveVisionParams()">保存识图设置</button>
+        <span class="hint" id="visionParamsHint" style="margin:0"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>缓存图片</h2>
+      <div class="hint" style="margin-top:0">DeepSeek 识图成功后按「图片内容哈希 + 参数档位」缓存在本机；同一张图再次出现直接复用摘要、不再调用 API。删除、过期清理都会同时删掉对应预览图片。</div>
+      <div class="row" style="margin-top:10px">
+        <div><label>搜索（摘要 / 指纹 / 档位）</label><input id="visionQuery" placeholder="输入关键词后回车" onkeydown="if(event.key==='Enter')searchVision()"></div>
+        <div><label>档位筛选</label><select id="visionProfileFilter" onchange="searchVision()"><option value="">全部档位</option></select></div>
+        <div><label>排序</label><select id="visionSort" onchange="searchVision()">
+          <option value="recent">最近命中 / 生成</option>
+          <option value="created">最近生成</option>
+          <option value="hits">命中次数</option>
+        </select></div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap">
+        <button class="ghost" onclick="searchVision()">查询</button>
+        <button class="ghost" style="color:var(--err)" onclick="deleteSelectedVision()">删除选中</button>
+        <span class="hint" id="visionCacheMeta" style="margin:0"></span>
+        <span class="hint" style="margin:0">（点击行首复选框可多选）</span>
+      </div>
+      <table>
+        <thead><tr><th style="width:28px"><input type="checkbox" id="visionSelectAll" onchange="toggleAllVision()"></th><th>预览</th><th>摘要</th><th>指纹</th><th>档位</th><th>命中</th><th>最近命中</th><th>操作</th></tr></thead>
+        <tbody id="visionCacheRows"></tbody>
+      </table>
+      <div id="visionCachePager"></div>
+    </div>
+
+    <div class="card">
+      <h2>测试识别（不写缓存）</h2>
+      <div class="hint" style="margin-top:0">直接用当前配置调用一次 DeepSeek 识图，不读写缓存、不计入聊天记录；用来确认 API Key、Base URL、模型与输出字数效果。</div>
+      <div class="row" style="margin-top:10px">
+        <div style="flex:1">
+          <label>选一张本地图片（png / jpg / gif / webp，≤ 10MB）</label>
+          <input id="visionTestFile" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+          <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+            <button class="primary" onclick="testVision()" id="visionTestBtn">测试识别</button>
+            <span class="hint" id="visionTestHint" style="margin:0"></span>
+          </div>
+        </div>
+        <div style="min-width:180px">
+          <label>预览</label>
+          <img id="visionTestPreview" class="sticker-preview" alt="测试图片预览">
+        </div>
+      </div>
+      <div id="visionTestResult" style="margin-top:10px"></div>
+    </div>
+
+    <div class="card">
+      <h2>最近识图记录</h2>
+      <table>
+        <thead><tr><th>时间</th><th>聊天</th><th>指纹</th><th>结果</th><th>耗时</th><th>Token</th><th>摘要 / 错误</th></tr></thead>
+        <tbody id="visionLog"></tbody>
+      </table>
+      <div id="visionLogPager"></div>
+      <div class="hint">命中缓存不调用 API、不计 token。结果：命中缓存 / 调用成功 / 失败 / 超时 / 空结果 / 屏蔽词 / 每日上限 / 不支持格式 / 共用调用。</div>
+    </div>
+  </section>
 </main>
 <div class="modal" id="sessionModal" onclick="if(event.target===this)closeSession()">
   <div class="modal-box">
@@ -460,6 +551,16 @@ public static class WebPage
     <div id="toolModalBody"></div>
   </div>
 </div>
+<div class="modal" id="visionModal" onclick="if(event.target===this)closeVisionDetail()">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2>识图缓存详情</h2>
+      <span style="flex:1"></span>
+      <button class="ghost" onclick="closeVisionDetail()">关闭</button>
+    </div>
+    <div id="visionModalBody"></div>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 <script>
 let cfg = null, params = [], statusWarnings = [], warningsOpen = false;
@@ -477,6 +578,7 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   if(b.dataset.tab==='connect')loadStatus();
   if(b.dataset.tab==='sim'){loadStatus();loadRecentToolCalls();}
   if(b.dataset.tab==='sticker'){loadStickers();loadStickerSettings();loadStickerLog();}
+  if(b.dataset.tab==='vision'){refreshVision();}
 });
 
 const STATE_TEXT = {Idle:'空闲', Active:'激活', Summarizing:'总结中', Closed:'已结束'};
@@ -637,10 +739,6 @@ async function loadStatus(){
       warningsOpen = false;
     }
     renderConfigWarnings();
-    const ocrHint = document.getElementById('ocrStatus');
-    if(ocrHint && s.ocr){
-      ocrHint.textContent = `图片 OCR 引擎：${s.ocr.name} · ${s.ocr.status} · ${s.ocr.enabled ? '已开启' : '功能默认关闭（可在下方「图片 OCR」分组开启）'}`;
-    }
     renderQqStatus(s);
     renderSessions(s);
   }catch(e){toast('状态读取失败：'+e.message);}
@@ -790,41 +888,87 @@ function renderToolSwitches(list){
   });
   box.innerHTML=bools.join('')+(nums.length?`<div class="row" style="margin-top:4px">${nums.join('')}</div>`:'');
 }
-async function loadParams(){
-  params = await api('/api/params');
-  renderToolSwitches(params);
-  const box=document.getElementById('params'); box.innerHTML='';
-  const groups={};
-  params.forEach(p=>{if(p.category==='工具')return;(groups[p.category]=groups[p.category]||[]).push(p)});
-  for(const [cat,list] of Object.entries(groups)){
-    let html=`<h3 style="font-size:13px;color:var(--accent);margin:16px 0 6px">${cat}</h3><div class="row">`;
-    list.forEach(p=>{
-      html+=`<div style="min-width:240px"><label>${p.name}${p.breaksCache?' <span class="tag">破坏缓存</span>':''}</label>`;
-      if(p.type==='bool') html+=`<input type="checkbox" data-param="${p.name}" ${p.value?'checked':''}>`;
-      else if(p.type==='int') html+=`<input type="number" step="1" min="${p.min??''}" max="${p.max??''}" data-param="${p.name}" value="${p.value}">`;
-      else if(p.type==='double') html+=`<input type="number" step="any" min="${p.min??''}" max="${p.max??''}" data-param="${p.name}" value="${p.value}">`;
-      else if(p.choices&&p.choices.length) html+=`<select data-param="${p.name}">${p.choices.map(c=>`<option ${c===p.value?'selected':''}>${c}</option>`).join('')}</select>`;
-      else if(p.type==='list') html+=`<input data-param="${p.name}" value="${(p.value||[]).join(',')}">`;
-      else html+=`<input data-param="${p.name}" value="${p.value}">`;
-      html+=`<div class="hint">${p.description}${p.min!==null?`（${p.min}–${p.max}）`:''}</div></div>`;
-    });
-    box.innerHTML+=html+'</div>';
-  }
+function paramFieldHtml(p){
+  let html=`<div style="min-width:240px"><label>${esc(p.name)}${p.breaksCache?' <span class="tag">破坏缓存</span>':''}</label>`;
+  if(p.type==='bool') html+=`<input type="checkbox" data-param="${esc(p.name)}" ${p.value?'checked':''}>`;
+  else if(p.type==='int') html+=`<input type="number" step="1" min="${p.min??''}" max="${p.max??''}" data-param="${esc(p.name)}" value="${esc(p.value)}">`;
+  else if(p.type==='double') html+=`<input type="number" step="any" min="${p.min??''}" max="${p.max??''}" data-param="${esc(p.name)}" value="${esc(p.value)}">`;
+  else if(p.choices&&p.choices.length) html+=`<select data-param="${esc(p.name)}">${p.choices.map(c=>`<option ${c===p.value?'selected':''}>${esc(c)}</option>`).join('')}</select>`;
+  else if(p.type==='list') html+=`<input data-param="${esc(p.name)}" value="${esc((p.value||[]).join(','))}">`;
+  else if(p.name==='image_ds_prompt') html+=`<textarea data-param="${esc(p.name)}" rows="2" placeholder="空=内置提示词；可用 {max_chars} 占位符">${esc(p.value||'')}</textarea>`;
+  else html+=`<input data-param="${esc(p.name)}" value="${esc(p.value??'')}">`;
+  html+=`<div class="hint">${esc(p.description)}${p.min!=null?`（${p.min}–${p.max}）`:''}</div></div>`;
+  return html;
 }
 
-async function saveParams(){
+function collectParamValues(rootSelector){
   const values={};
-  document.querySelectorAll('#params [data-param]').forEach(el=>{
+  document.querySelectorAll(rootSelector+' [data-param]').forEach(el=>{
     const name=el.dataset.param;
     if(el.type==='checkbox') values[name]=el.checked;
     else if(el.tagName==='SELECT') values[name]=el.value;
     else {
       const spec=params.find(p=>p.name===name);
-      if(spec.type==='int'||spec.type==='double') values[name]=Number(el.value);
-      else if(spec.type==='list') values[name]=el.value.split(/[,，;；]/).map(s=>s.trim()).filter(Boolean);
+      if(spec&&(spec.type==='int'||spec.type==='double')) values[name]=Number(el.value);
+      else if(spec&&spec.type==='list') values[name]=el.value.split(/[,，;；]/).map(s=>s.trim()).filter(Boolean);
       else values[name]=el.value;
     }
   });
+  return values;
+}
+
+function renderVisionParamForm(){
+  const box=document.getElementById('visionParams');
+  if(!box) return;
+  const list=params.filter(p=>p.category==='图片识别');
+  if(!list.length){box.innerHTML='<div class="hint">没有图片识别参数</div>';return;}
+  box.innerHTML=`<div class="row">${list.map(paramFieldHtml).join('')}</div>`;
+}
+
+async function loadVisionParams(){
+  try{
+    params = await api('/api/params');
+    renderVisionParamForm();
+  }catch(e){
+    const box=document.getElementById('visionParams');
+    if(box) box.innerHTML='<div class="hint" style="color:var(--err)">识图设置读取失败：'+esc(e.message)+'</div>';
+  }
+}
+
+async function saveVisionParams(){
+  const hint=document.getElementById('visionParamsHint');
+  if(hint) hint.textContent='保存中…';
+  const values=collectParamValues('#visionParams');
+  try{
+    const r=await api('/api/params',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});
+    toast('识图设置已保存' + ((r.warnings&&r.warnings.length)?('，'+r.warnings.length+' 条告警'):''));
+    if(hint) hint.textContent='已保存' + ((r.warnings&&r.warnings.length)?`（${r.warnings.length} 条配置告警）`:'');
+    await refreshVision();
+    await loadPromptFramework();
+  }catch(e){
+    if(hint) hint.textContent='保存失败：'+e.message;
+    toast('保存失败：'+e.message);
+  }
+}
+
+async function loadParams(){
+  params = await api('/api/params');
+  renderToolSwitches(params);
+  renderVisionParamForm();
+  const box=document.getElementById('params'); box.innerHTML='';
+  const groups={};
+  // 工具在「工具」卡片、图片识别在「识图」页、表情包在「表情包」页各自管理，调参页不再重复渲染。
+  const moved=new Set(['工具','表情包','图片识别']);
+  params.forEach(p=>{if(moved.has(p.category))return;(groups[p.category]=groups[p.category]||[]).push(p)});
+  for(const [cat,list] of Object.entries(groups)){
+    let html=`<h3 style="font-size:13px;color:var(--accent);margin:16px 0 6px">${esc(cat)}</h3><div class="row">`;
+    list.forEach(p=>{ html+=paramFieldHtml(p); });
+    box.innerHTML+=html+'</div>';
+  }
+}
+
+async function saveParams(){
+  const values=collectParamValues('#params');
   try{
     const r=await api('/api/params',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});
     toast('参数已保存' + ((r.warnings&&r.warnings.length)?('，'+r.warnings.length+' 条告警'):''));
@@ -1139,8 +1283,8 @@ async function clearMind(target){
 
 // ---------------------------------------------------------------- 分页（人物 / 事件 / 表情包命中）
 const PAGE_SIZE_OPTIONS=[10,20,50,100];
-const paged={persons:{page:1,size:20,total:0},events:{page:1,size:20,total:0},sticker:{page:1,size:20,total:0}};
-const PAGE_LOADERS={persons:()=>loadPersons(),events:()=>loadEvents(),sticker:()=>loadStickerLog()};
+const paged={persons:{page:1,size:20,total:0},events:{page:1,size:20,total:0},sticker:{page:1,size:20,total:0},visionCache:{page:1,size:20,total:0},visionLog:{page:1,size:20,total:0}};
+const PAGE_LOADERS={persons:()=>loadPersons(),events:()=>loadEvents(),sticker:()=>loadStickerLog(),visionCache:()=>loadVisionCache(),visionLog:()=>loadVisionLog()};
 
 function initPaged(){
   Object.keys(paged).forEach(k=>{
@@ -1874,6 +2018,254 @@ async function loadStickerLog(){
     if(!(r.items||[]).length) tb.innerHTML='<tr><td colspan="7" style="color:var(--dim)">还没有命中记录。回复里出现关键词后这里会有记录（被概率拦下的也会记）。</td></tr>';
     renderPager('sticker','stickerLogPager');
   }catch(e){/* 忽略 */}
+}
+
+// ---------------------------------------------------------------- 识图（DeepSeek 识图 + 缓存）
+const VISION_RESULT={hit:'命中缓存',ok:'调用成功',failed:'失败',timeout:'超时',empty:'空结果',blocked:'屏蔽词',limit:'每日上限',unsupported:'不支持格式',shared:'共用调用'};
+let visionTestDataUrl='';
+
+function fmtBytes(n){
+  n=Number(n)||0;
+  if(n>=1024*1024) return (n/1024/1024).toFixed(2)+' MB';
+  if(n>=1024) return (n/1024).toFixed(1)+' KB';
+  return n+' B';
+}
+
+function renderVisionStatus(status,stats){
+  status=status||{}; stats=stats||{};
+  const mode=status.mode||'off';
+  const dot=document.getElementById('visionDot');
+  if(mode==='ds') dot.className='dot '+((status.ds&&status.ds.available)?'on':'warn');
+  else if(mode==='ocr') dot.className='dot '+((status.ocr&&status.ocr.available)?'on':'warn');
+  else dot.className='dot';
+  document.getElementById('visionModeText').textContent =
+    mode==='ds' ? '图片识别：DeepSeek 识图（ds）' : mode==='ocr' ? '图片识别：本地 OCR（ocr）' : '图片识别：关闭（off）';
+  const tag=document.getElementById('visionEngineTag');
+  if(mode==='ds'){
+    const ok=status.ds&&status.ds.available;
+    tag.textContent=ok?'已配置 API Key':'未配置 API Key';
+    tag.className='tag '+(ok?'ok':'warn');
+  } else if(mode==='ocr'){
+    const ok=status.ocr&&status.ocr.available;
+    tag.textContent=ok?'OCR 可用':'OCR 不可用';
+    tag.className='tag '+(ok?'ok':'warn');
+  } else {
+    tag.textContent='未启用';
+    tag.className='tag';
+  }
+  const ocr=status.ocr||{}, ds=status.ds||{};
+  document.getElementById('visionEngineHint').textContent =
+    `本地 OCR：${ocr.name||'—'} · ${ocr.status||'—'}${ocr.enabled?'（当前模式）':''} ｜ DeepSeek 识图：${ds.status||'—'}${ds.enabled?'（当前模式）':''} · 模型 ${ds.model||'—'}`;
+  document.getElementById('visionSettingsHint').textContent =
+    `每图摘要 ≤ ${ds.maxChars??'—'} 字 · detail=${ds.detail||'—'} · 缓存${status.cacheEnabled?'开启':'关闭'}：${status.cacheTtlDays>0?status.cacheTtlDays+' 天未用过期':'永不过期'} · 上限 ${status.cacheMaxEntries} 条 / ${status.cacheMaxMb} MB · 每日调用上限 ${status.dailyMaxCalls>0?status.dailyMaxCalls+' 次':'不限'}`;
+  const items=[
+    ['缓存条数',stats.entries??0],
+    ['预览占用',fmtBytes(stats.imageBytes)],
+    ['累计命中',stats.totalHits??0],
+    ['今日实际调用',stats.callsToday??0],
+    ['今日 token',stats.tokensToday??0],
+    ['识图记录条数',stats.logRows??0],
+  ];
+  document.getElementById('visionStats').innerHTML=items.map(([k,v])=>`<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');
+}
+
+async function refreshVision(){
+  await loadVisionParams();
+  await loadVisionCache();
+  await loadVisionLog();
+}
+
+function searchVision(){
+  paged.visionCache.page=1;
+  loadVisionCache();
+}
+
+async function loadVisionCache(){
+  const st=paged.visionCache;
+  const q=document.getElementById('visionQuery').value.trim();
+  const pf=document.getElementById('visionProfileFilter').value;
+  const sort=document.getElementById('visionSort').value;
+  try{
+    const r=await api(`/api/vision/cache?q=${encodeURIComponent(q)}&profile=${encodeURIComponent(pf)}&sort=${encodeURIComponent(sort)}&page=${st.page}&pageSize=${st.size}`);
+    renderVisionStatus(r.status,r.stats);
+    st.page=r.page||1; st.total=r.total||0;
+    const sel=document.getElementById('visionProfileFilter');
+    const current=sel.value;
+    const profiles=((r.stats&&r.stats.profiles)||[]).map(p=>p.profile);
+    sel.innerHTML='<option value="">全部档位</option>'+profiles.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');
+    if(profiles.includes(current)) sel.value=current;
+    const tb=document.getElementById('visionCacheRows'); tb.innerHTML='';
+    (r.items||[]).forEach(row=>{
+      const dims=(row.width&&row.height)?`${row.width}×${row.height} · `:'';
+      tb.innerHTML+=`<tr>
+        <td><input type="checkbox" class="vision-pick" value="${esc(row.cacheKey)}"></td>
+        <td>${row.hasImage?`<img class="sticker-thumb" src="${esc(row.imageUrl)}" alt="" onclick="openVisionDetail('${esc(row.cacheKey)}')" style="cursor:pointer">`:'<span class="hint">无图</span>'}</td>
+        <td style="max-width:320px">${esc(row.summary)}</td>
+        <td><code title="SHA-256">${esc((row.sha256||'').slice(0,12))}…</code><div class="hint" style="margin:0">${esc(dims)}${fmtBytes(row.byteSize)}</div></td>
+        <td><code title="${esc(row.profile)}">${esc(row.detail)} · ${row.maxChars}字</code><div class="hint" style="margin:0">MD5 ${esc((row.md5||'').slice(0,8))}…</div></td>
+        <td>${row.hitCount||0} 次</td>
+        <td>${row.lastHitAt?fmtUnix(row.lastHitAt):'—'}<div class="hint" style="margin:0">建于 ${fmtUnix(row.createdAt)}</div></td>
+        <td class="vision-actions">
+          <button class="ghost" onclick="openVisionDetail('${esc(row.cacheKey)}')">查看</button>
+          <button class="ghost" style="color:var(--err)" onclick="deleteVisionItem('${esc(row.cacheKey)}')">删除</button>
+        </td></tr>`;
+    });
+    if(!(r.items||[]).length) tb.innerHTML='<tr><td colspan="8" style="color:var(--dim)">还没有缓存图片。切换到 DeepSeek 识图（ds）并识别过图片后，缓存会自动出现在这里。</td></tr>';
+    document.getElementById('visionCacheMeta').textContent=`共 ${st.total} 条`;
+    document.getElementById('visionSelectAll').checked=false;
+    renderPager('visionCache','visionCachePager');
+  }catch(e){
+    toast('识图缓存读取失败：'+e.message);
+  }
+}
+
+function toggleAllVision(){
+  const on=document.getElementById('visionSelectAll').checked;
+  document.querySelectorAll('.vision-pick').forEach(el=>el.checked=on);
+}
+
+async function deleteSelectedVision(){
+  const keys=[...document.querySelectorAll('.vision-pick:checked')].map(el=>el.value);
+  if(!keys.length){toast('先勾选要删除的缓存');return;}
+  if(!confirm(`删除选中的 ${keys.length} 条缓存？对应的预览图片也会一起删掉。`)) return;
+  try{
+    const r=await api('/api/vision/cache/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keys})});
+    toast(`已删除 ${r.removed??keys.length} 条`);
+    await refreshVision();
+  }catch(e){toast('删除失败：'+e.message);}
+}
+
+async function deleteVisionItem(key){
+  if(!confirm('删除这条识图缓存？对应的预览图片也会一起删掉。')) return;
+  try{
+    await api('/api/vision/cache/'+encodeURIComponent(key),{method:'DELETE'});
+    toast('已删除');
+    await refreshVision();
+  }catch(e){toast('删除失败：'+e.message);}
+}
+
+async function cleanupVisionCache(){
+  try{
+    const r=await api('/api/vision/cache/cleanup',{method:'POST'});
+    toast(`已清理 ${r.removed??0} 条（过期/超限）`);
+    const hint=document.getElementById('visionCleanupHint');
+    if(hint) hint.textContent=r.removed>0?`刚清理 ${r.removed} 条，剩余 ${r.entries} 条`:'没有需要清理的条目';
+    await refreshVision();
+  }catch(e){toast('清理失败：'+e.message);}
+}
+
+async function clearVisionCache(){
+  if(!confirm('清空全部识图缓存？所有缓存摘要和对应预览图片都会被删除，之后同一张图需要重新调用 DeepSeek 识图。')) return;
+  try{
+    const r=await api('/api/vision/cache/clear',{method:'POST'});
+    toast(`已清空 ${r.removed??0} 条`);
+    await refreshVision();
+  }catch(e){toast('清空失败：'+e.message);}
+}
+
+async function openVisionDetail(key){
+  try{
+    const row=await api('/api/vision/cache/'+encodeURIComponent(key));
+    const body=document.getElementById('visionModalBody');
+    const dims=(row.width&&row.height)?`${row.width}×${row.height}`:'—';
+    body.innerHTML=`
+      ${row.hasImage?`<img class="vision-detail-img" src="${esc(row.imageUrl)}" alt="缓存图片">`:'<div class="hint">这张缓存没有保存预览图片（保存图片开关关闭或文件已被清理）。</div>'}
+      <label>摘要（${row.charCount} 字）</label>
+      <div class="vision-summary-box">${esc(row.summary)}</div>
+      <div class="vision-meta">
+        <div><b>SHA-256：</b><code>${esc(row.sha256)}</code></div>
+        <div><b>MD5：</b><code>${esc(row.md5)}</code></div>
+        <div><b>缓存键：</b><code>${esc(row.cacheKey)}</code></div>
+        <div><b>格式 / 尺寸 / 大小：</b>${esc(row.contentType||'—')} · ${esc(dims)} · ${fmtBytes(row.byteSize)}</div>
+        <div><b>参数档位：</b><code>${esc(row.profile)}</code>（模型 ${esc(row.model)} · detail ${esc(row.detail)} · ≤${row.maxChars} 字）</div>
+        <div><b>生成时 token / 耗时：</b>${row.lastPromptTokens!=null?`${row.lastPromptTokens} + ${row.lastCompletionTokens} token`:'—'} · ${row.lastLatencyMs!=null?row.lastLatencyMs+' ms':'—'}</div>
+        <div><b>命中次数：</b>${row.hitCount||0} 次 · 最近命中：${row.lastHitAt?fmtUnix(row.lastHitAt):'—'} · 创建：${fmtUnix(row.createdAt)}</div>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+        <button class="ghost" onclick="copyVisionSummary()">复制摘要</button>
+        <button class="ghost" style="color:var(--err)" onclick="deleteVisionItem('${esc(row.cacheKey)}').then(closeVisionDetail)">删除此条</button>
+      </div>`;
+    body.dataset.summary=row.summary||'';
+    document.getElementById('visionModal').classList.add('open');
+  }catch(e){toast('读取详情失败：'+e.message);}
+}
+
+function closeVisionDetail(){document.getElementById('visionModal').classList.remove('open');}
+
+async function copyVisionSummary(){
+  const text=document.getElementById('visionModalBody').dataset.summary||'';
+  try{
+    await navigator.clipboard.writeText(text);
+    toast('摘要已复制');
+  }catch(e){
+    toast('复制失败，请手动选中复制');
+  }
+}
+
+async function loadVisionLog(){
+  try{
+    const st=paged.visionLog;
+    const r=await api(`/api/vision/log?page=${st.page}&pageSize=${st.size}`)||{};
+    st.page=r.page||1; st.total=r.total||0;
+    const tb=document.getElementById('visionLog'); tb.innerHTML='';
+    (r.items||[]).forEach(row=>{
+      const tone=(row.result==='hit'||row.result==='ok')?'ok':(row.result==='failed'||row.result==='unsupported')?'err':'warn';
+      const tokens=row.called?`${row.promptTokens}/${row.completionTokens}`:'—';
+      const excerpt=row.summaryExcerpt||row.error||'—';
+      tb.innerHTML+=`<tr>
+        <td>${fmtUnix(row.createdAt)}</td>
+        <td><code style="font-size:11px" title="${esc(row.chatId)}">${esc(short(row.chatId))}</code></td>
+        <td><code title="SHA-256">${esc((row.sha256||'').slice(0,12))}…</code></td>
+        <td><span class="tag ${tone}">${esc(VISION_RESULT[row.result]||row.result)}</span></td>
+        <td>${row.latencyMs!=null?row.latencyMs+' ms':'—'}</td>
+        <td>${tokens}</td>
+        <td>${esc(excerpt)}</td></tr>`;
+    });
+    if(!(r.items||[]).length) tb.innerHTML='<tr><td colspan="7" style="color:var(--dim)">还没有识图记录。切换到 DeepSeek 识图（ds）后，收到图片或命中缓存都会记录在这里。</td></tr>';
+    renderPager('visionLog','visionLogPager');
+  }catch(e){/* 忽略 */}
+}
+
+document.getElementById('visionTestFile').addEventListener('change',e=>{
+  const f=e.target.files[0];
+  const img=document.getElementById('visionTestPreview');
+  visionTestDataUrl='';
+  if(!f){img.removeAttribute('src');img.style.display='none';return;}
+  if(f.size>10*1024*1024){toast('图片超过 10MB');e.target.value='';img.removeAttribute('src');img.style.display='none';return;}
+  const reader=new FileReader();
+  reader.onload=()=>{visionTestDataUrl=reader.result;img.src=visionTestDataUrl;img.style.display='block';};
+  reader.readAsDataURL(f);
+});
+
+async function testVision(){
+  const hint=document.getElementById('visionTestHint');
+  const box=document.getElementById('visionTestResult');
+  if(!visionTestDataUrl){box.innerHTML='<div class="hint">先选一张图片</div>';return;}
+  const btn=document.getElementById('visionTestBtn');
+  btn.disabled=true; hint.textContent='识别中…'; box.innerHTML='<div class="hint">正在调用 DeepSeek 识图…</div>';
+  try{
+    const r=await api('/api/vision/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dataUrl:visionTestDataUrl})});
+    if(!r.ok){
+      box.innerHTML=`<div class="hint" style="color:var(--err)">失败：${esc(r.error||'未知错误')}</div>`;
+      hint.textContent='失败';
+    } else {
+      const fp=r.fingerprint||{};
+      box.innerHTML=`<div class="vision-meta">
+        <div><b>摘要：</b>${esc(r.text)}（${r.truncated?'超出已截断':'未截断'}，上限 ${r.maxChars} 字）</div>
+        <div><b>SHA-256：</b><code>${esc(fp.sha256)}</code></div>
+        <div><b>MD5：</b><code>${esc(fp.md5)}</code></div>
+        <div><b>格式 / 尺寸 / 大小：</b>${esc(fp.format)} · ${fp.width&&fp.height?fp.width+'×'+fp.height:'—'} · ${fmtBytes(fp.byteSize)}</div>
+        <div><b>模型 / detail：</b>${esc(r.model)} / ${esc(r.detail)} · <b>耗时：</b>${r.latencyMs} ms · <b>token：</b>${r.usage.prompt} + ${r.usage.completion}</div>
+        <div><b>当前档位是否已有缓存：</b>${r.cached?'是（正式识别会直接命中）':'否（本次测试不写缓存）'}</div>
+      </div>`;
+      hint.textContent='识别完成';
+    }
+  }catch(e){
+    box.innerHTML=`<div class="hint" style="color:var(--err)">测试失败：${esc(e.message)}</div>`;
+    hint.textContent='失败';
+  }finally{
+    btn.disabled=false;
+  }
 }
 
 function esc(s){return (s==null?'':String(s)).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}

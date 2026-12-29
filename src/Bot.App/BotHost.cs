@@ -1,10 +1,12 @@
 using Bot.Core;
 using Bot.Core.Abstractions;
 using Bot.Core.Config;
+using Bot.Core.Llm;
 using Bot.Core.Memory;
 using Bot.Core.Runtime;
 using Bot.Core.Search;
 using Bot.Core.Text;
+using Bot.Core.Vision;
 using Bot.QQ;
 using Bot.SnowLuma;
 using Microsoft.Extensions.Logging;
@@ -41,7 +43,12 @@ public sealed class BotHost : IAsyncDisposable
         Log = LoggerFactory.CreateLogger<BotHost>();
         _models = new ModelProvider(LoggerFactory.CreateLogger<Bot.Core.Llm.DeepSeekChatModel>());
         _webSearch = new WebSearchProvider();
+#if NO_OCR
+        Ocr = new UnavailableOcrEngine();
+#else
         Ocr = new WindowsOcrEngine();
+#endif
+        Vision = new DeepSeekVisionEngine(() => _settings.Llm, LoggerFactory.CreateLogger<DeepSeekVisionEngine>());
         Db = new Db(Profile.DbFile);
         // 真实连接（官方 QQ / SnowLuma）共用 data\mind.db；Mock 单独隔离，避免试聊污染真实状态。
         var mindPath = ActiveConnection == "mock"
@@ -54,8 +61,14 @@ public sealed class BotHost : IAsyncDisposable
 
     public ILogger<BotHost> Log { get; }
 
-    /// <summary>本地图片 OCR 引擎（Windows 自带）。功能默认关闭；开关在调参页「图片 OCR」。</summary>
+    /// <summary>本地图片 OCR 引擎（Windows 自带）。功能默认关闭；开关在调参页「图片识别」。</summary>
     public IOcrEngine Ocr { get; }
+
+    /// <summary>DeepSeek 图像理解引擎（复用聊天 API Key / Base URL，模型由 image_ds_model 单独指定）。</summary>
+    public IVisionEngine Vision { get; }
+
+    /// <summary>识图缓存：摘要与元数据存库，预览图片落盘在 Profile.VisionCacheDirectory。</summary>
+    public VisionCacheStore VisionCache { get; private set; } = null!;
 
     public Db Db { get; }
 
@@ -129,6 +142,7 @@ public sealed class BotHost : IAsyncDisposable
         }
 
         Db.Initialize();
+        VisionCache = new VisionCacheStore(Db, Profile.VisionCacheDirectory);
         Mind = new MindStateStore(MindDb);
 
         OpLog = new MemoryOpLog(Db);
@@ -173,7 +187,9 @@ public sealed class BotHost : IAsyncDisposable
             memoryView: UnifiedMemory,
             mind: Mind,
             ocr: Ocr,
-            webSearch: _webSearch);
+            webSearch: _webSearch,
+            vision: Vision,
+            visionCache: VisionCache);
 
         Adapter.MessageReceived += message => Runtime.EnqueueAsync(message);
 
@@ -185,8 +201,8 @@ public sealed class BotHost : IAsyncDisposable
 
         _started = true;
 
-        Log.LogInformation("机器人已启动 v{Version}｜适配器={Adapter}｜图片 OCR={Ocr}｜数据目录={Root}",
-            AppVersion.Current, AdapterName, Ocr.Status, Profile.Root);
+        Log.LogInformation("机器人已启动 v{Version}｜适配器={Adapter}｜图片 OCR={Ocr}｜DeepSeek 识图={Vision}｜数据目录={Root}",
+            AppVersion.Current, AdapterName, Ocr.Status, Vision.Status, Profile.Root);
     }
 
     public void SaveSettings(AppSettings settings)
@@ -300,6 +316,7 @@ public sealed class BotHost : IAsyncDisposable
         UnifiedMemory?.Dispose();
         _models.Dispose();
         _webSearch.Dispose();
+        (Vision as IDisposable)?.Dispose();
         _started = false;
     }
 

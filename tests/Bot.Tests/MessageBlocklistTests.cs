@@ -94,10 +94,10 @@ public sealed class MessageBlocklistTests
     [Fact]
     public async Task Blocked_word_wins_over_name_command()
     {
-        // 闸门在 `名字=XXX` 解析之前：被屏蔽的消息不执行指令，也不回一句。
-        await using var h = WithBlocked("=");
+        // 闸门在 `#指令` 解析之前：被屏蔽的消息不执行指令，也不回一句。
+        await using var h = WithBlocked("#");
 
-        var reply = await h.TurnAsync("名字=大肥鱼");
+        var reply = await h.TurnAsync("#名字 大肥鱼");
 
         Assert.Null(reply);
         Assert.Empty(h.Adapter.Sent);

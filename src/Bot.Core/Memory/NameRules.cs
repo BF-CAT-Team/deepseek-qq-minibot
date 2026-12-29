@@ -14,7 +14,7 @@ public sealed record NameCheck(bool Ok, string Name, string? Reason)
 public sealed record NameChangeResult(bool Ok, bool Changed, string Name, string Message, PersonRow? Person);
 
 /// <summary>
-/// 名字写入规则（所有入口共用：总结入库、名字学习、`名字=XXX` 指令）。
+/// 名字写入规则（所有入口共用：总结入库、名字学习、`#名字` 指令）。
 /// <para>
 /// 目标不是"严格"，而是避免两类脏数据：占位名（路人A / 群友04 / P016）和重名。
 /// 重名会造成 <c>ResolveByLabel</c> 随机命中、事件相关人显示错人，所以宁可不写。

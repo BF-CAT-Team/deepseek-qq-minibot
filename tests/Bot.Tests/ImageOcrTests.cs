@@ -18,7 +18,7 @@ public sealed class ImageOcrTests
     private static Harness Create(FakeOcrEngine ocr, Action<JsonObject>? tweak = null) =>
         new(tweakParameters: p =>
         {
-            p["image_ocr_enabled"] = true;
+            p["image_recognition_mode"] = "ocr";
             tweak?.Invoke(p);
         }, ocr: ocr);
 

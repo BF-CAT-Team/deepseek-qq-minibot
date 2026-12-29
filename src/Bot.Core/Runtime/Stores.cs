@@ -11,6 +11,27 @@ public sealed record CostSummary(
     long CompletionTokens,
     double PrefixHitRatio);
 
+/// <summary>用量统计（来自 request_log 的实算值）。</summary>
+public sealed record UsageTotals(
+    int ChatRequests,
+    int SummaryRequests,
+    int FailedRequests,
+    long PromptTokens,
+    long CacheHitTokens,
+    long CacheMissTokens,
+    long CompletionTokens,
+    long LatencyMs,
+    int LatencySamples)
+{
+    public int Requests => ChatRequests + SummaryRequests;
+
+    public long TotalTokens => PromptTokens + CompletionTokens;
+
+    public double CacheHitRatio => PromptTokens > 0 ? CacheHitTokens / (double)PromptTokens : 0;
+
+    public double AverageLatencyMs => LatencySamples > 0 ? LatencyMs / (double)LatencySamples : 0;
+}
+
 /// <summary>
 /// request_log 的读写。这是成本与缓存分析的<b>唯一事实来源</b>（文档 6.4 / 8.1）：
 /// 看板上的数字一律由日志实算，不引用文档里的示例权重。
@@ -110,42 +131,83 @@ public sealed class RequestLogStore
 
     public CostSummary Summarize(string? chatId, long sinceUnix)
     {
-        var where = chatId is null ? "sent_at >= @since" : "chat_id=@c AND sent_at >= @since";
-        var args = chatId is null
-            ? new (string, object?)[] { ("@since", sinceUnix) }
-            : new (string, object?)[] { ("@c", chatId), ("@since", sinceUnix) };
+        var usage = SummarizeUsage(sinceUnix, chatId);
+        var total = usage.CacheHitTokens + usage.CacheMissTokens;
+        return new CostSummary(
+            usage.Requests,
+            usage.PromptTokens,
+            usage.CacheHitTokens,
+            usage.CacheMissTokens,
+            usage.CompletionTokens,
+            total > 0 ? usage.CacheHitTokens / (double)total : 0);
+    }
 
-        var row = _db.Query(
-            $"""
-             SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(cache_hit_tokens),0),
-                    COALESCE(SUM(cache_miss_tokens),0), COALESCE(SUM(completion_tokens),0)
-             FROM request_log WHERE {where}
-             """,
-            reader => new
-            {
-                Count = reader.GetInt32(0),
-                Prompt = reader.GetInt64(1),
-                Hit = reader.GetInt64(2),
-                Miss = reader.GetInt64(3),
-                Completion = reader.GetInt64(4),
-            },
-            args);
+    /// <summary>
+    /// 按时间（及可选的聊天）统计调用次数与 Token 用量。
+    /// 缓存未命中缺失时用 prompt - hit 补出，保证命中率的分母等于总输入 token。
+    /// </summary>
+    public UsageTotals SummarizeUsage(long sinceUnix, string? chatId = null)
+    {
+        const string columns = """
+            COALESCE(SUM(CASE WHEN kind='chat' THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN kind='summary' THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(COALESCE(prompt_tokens,0)),0),
+            COALESCE(SUM(COALESCE(cache_hit_tokens,0)),0),
+            COALESCE(SUM(COALESCE(cache_miss_tokens, COALESCE(prompt_tokens,0) - COALESCE(cache_hit_tokens,0))),0),
+            COALESCE(SUM(COALESCE(completion_tokens,0)),0),
+            COALESCE(SUM(COALESCE(latency_ms,0)),0),
+            COUNT(latency_ms)
+            """;
 
-        if (row.Count == 0 || row.Count == 1 && row[0].Count == 0)
+        UsageTotals? row;
+        if (chatId is null)
         {
-            return new CostSummary(0, 0, 0, 0, 0, 0);
+            row = _db.QueryOne(
+                $"SELECT {columns} FROM request_log WHERE sent_at >= @since",
+                MapUsage,
+                ("@since", sinceUnix));
+        }
+        else
+        {
+            row = _db.QueryOne(
+                $"SELECT {columns} FROM request_log WHERE chat_id=@c AND sent_at >= @since",
+                MapUsage,
+                ("@c", chatId),
+                ("@since", sinceUnix));
         }
 
-        var item = row[0];
-        var total = item.Hit + item.Miss;
-        return new CostSummary(
-            item.Count,
-            item.Prompt,
-            item.Hit,
-            item.Miss,
-            item.Completion,
-            total > 0 ? item.Hit / (double)total : 0);
+        return row ?? new UsageTotals(0, 0, 0, 0, 0, 0, 0, 0, 0);
     }
+
+    /// <summary>取出所有有 Token 用量的请求，供费用估算按时间分入高峰/低谷。</summary>
+    public IReadOnlyList<UsageCostRow> ListUsageForCost() =>
+        _db.Query(
+            """
+            SELECT sent_at, model,
+                   COALESCE(cache_hit_tokens, 0),
+                   MAX(COALESCE(cache_miss_tokens, COALESCE(prompt_tokens, 0) - COALESCE(cache_hit_tokens, 0)), 0),
+                   COALESCE(completion_tokens, 0)
+            FROM request_log
+            WHERE COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0) > 0
+            """,
+            reader => new UsageCostRow(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetInt64(2),
+                reader.GetInt64(3),
+                reader.GetInt64(4)));
+
+    private static UsageTotals MapUsage(Microsoft.Data.Sqlite.SqliteDataReader reader) => new(
+        (int)reader.GetInt64(0),
+        (int)reader.GetInt64(1),
+        (int)reader.GetInt64(2),
+        reader.GetInt64(3),
+        reader.GetInt64(4),
+        reader.GetInt64(5),
+        reader.GetInt64(6),
+        reader.GetInt64(7),
+        (int)reader.GetInt64(8));
 
     private static RequestLogRow MapRow(Microsoft.Data.Sqlite.SqliteDataReader reader) => new(
         reader.GetString(0),

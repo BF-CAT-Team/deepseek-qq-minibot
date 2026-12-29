@@ -44,6 +44,10 @@ public sealed class ChatRuntime : IAsyncDisposable
     private readonly MindStateStore _mind;
     private readonly IOcrEngine? _ocr;
     private readonly ConditionalWeakTable<IncomingMessage, Task<string?>> _ocrTasks = new();
+    private readonly IVisionEngine? _vision;
+    private readonly VisionCacheStore? _visionCache;
+    private readonly ConditionalWeakTable<IncomingMessage, Task<string?>> _visionTasks = new();
+    private readonly ConcurrentDictionary<string, Task<VisionCallOutcome>> _visionFlights = new(StringComparer.Ordinal);
     private string? _archiveLastDay;
 
     private readonly ConcurrentDictionary<string, ChatState> _chats = new(StringComparer.Ordinal);
@@ -72,7 +76,9 @@ public sealed class ChatRuntime : IAsyncDisposable
         UnifiedMemoryView? memoryView = null,
         MindStateStore? mind = null,
         IOcrEngine? ocr = null,
-        WebSearchProvider? webSearch = null)
+        WebSearchProvider? webSearch = null,
+        IVisionEngine? vision = null,
+        VisionCacheStore? visionCache = null)
     {
         _db = db;
         _clock = clock;
@@ -96,6 +102,8 @@ public sealed class ChatRuntime : IAsyncDisposable
         _memoryView = memoryView;
         _mind = mind ?? new MindStateStore(db);
         _ocr = ocr;
+        _vision = vision;
+        _visionCache = visionCache;
         _log = log ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<ChatRuntime>.Instance;
     }
 
@@ -109,6 +117,7 @@ public sealed class ChatRuntime : IAsyncDisposable
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
+        CleanupVisionCache();
         _loop = LoopAsync(_cts.Token);
 
         // 恢复必须放后台：进程重启时要重放 WAL、给孤儿会话补总结，这些都要调模型。
@@ -181,10 +190,10 @@ public sealed class ChatRuntime : IAsyncDisposable
             return Task.CompletedTask;
         }
 
-        // 指令消息不进对话、不触发模型。
-        if (!message.IsSelf && NameCommand.TryParse(message.Content, out var requestedName))
+        // 指令消息不进对话、不触发模型。格式统一为 `#指令 [参数]`。
+        if (!message.IsSelf && ChatCommands.TryParse(message.Content, out var chatCommand))
         {
-            return HandleNameCommandAsync(message, requestedName);
+            return HandleCommandAsync(message, chatCommand);
         }
 
         var typedMeaningful = !TriggerEngine.IsOnlyNoise(message.Content);
@@ -193,6 +202,12 @@ public sealed class ChatRuntime : IAsyncDisposable
                      && cfg.ImageOcrEnabled
                      && _adapter is IInboundImageSource
                      && _ocr is { IsAvailable: true };
+        var canVision = !message.IsSelf
+                        && message.Images.Count > 0
+                        && cfg.ImageDsEnabled
+                        && _adapter is IInboundImageSource
+                        && _vision is { IsAvailable: true }
+                        && _visionCache is not null;
 
         if (!typedMeaningful)
         {
@@ -204,10 +219,36 @@ public sealed class ChatRuntime : IAsyncDisposable
                 return Task.CompletedTask;
             }
 
-            if (message.Images.Count > 0 && cfg.ImageOcrEnabled && _ocr is { } engine && !engine.IsAvailable)
+            if (canVision)
+            {
+                if (IsDirectlyAddressedToBot(message))
+                {
+                    // 纯图直接叫机器人（@ / 回复机器人）：这张图就是要进入对话的，立刻识图；成功才入站。
+                    var task = ScheduleVision(message, cfg);
+                    _ = CompletePureImageAsync(message, task);
+                    return Task.CompletedTask;
+                }
+
+                if (IsInLiveConversation(message.ChatId))
+                {
+                    // 会话进行中的纯图先作为候选消息入缓冲；只有真正被并入环境历史/背景/回复时才会识图。
+                    return IngestAsync(message);
+                }
+
+                // DS 识图有 token 成本：没进入任何对话的纯图（群里随手发的表情包等）不调用 API、不入库。
+                _log.LogInformation("[{Chat}] 纯图片不在对话中，已忽略（DS 识图只识别对话中的图片）", Mask(message.ChatId));
+                return Task.CompletedTask;
+            }
+
+            if (message.Images.Count > 0 && cfg.ImageOcrEnabled && _ocr is { IsAvailable: false } ocrEngine)
             {
                 _log.LogWarning("[{Chat}] 图片 OCR 引擎不可用，纯图片消息已忽略：{Status}",
-                    Mask(message.ChatId), engine.Status);
+                    Mask(message.ChatId), ocrEngine.Status);
+            }
+            else if (message.Images.Count > 0 && cfg.ImageDsEnabled && _vision is { IsAvailable: false } visionEngine)
+            {
+                _log.LogWarning("[{Chat}] DeepSeek 识图不可用，纯图片消息已忽略：{Status}",
+                    Mask(message.ChatId), visionEngine.Status);
             }
             else
             {
@@ -223,7 +264,42 @@ public sealed class ChatRuntime : IAsyncDisposable
             ScheduleOcr(message, cfg);
         }
 
+        // DS 模式不在入站时识图：等到回复/环境历史/背景组装前，只识别真正进入本轮对话的图片。
         return IngestAsync(message);
+    }
+
+    /// <summary>这条消息是否直接叫机器人（@ 或在回复机器人的消息）。纯图靠这个判断是否值得立刻识图。</summary>
+    private bool IsDirectlyAddressedToBot(IncomingMessage message)
+    {
+        if (message.MentionsBot)
+        {
+            return true;
+        }
+
+        if (message.ReplyToMessageId is null || !_chats.TryGetValue(message.ChatId, out var state))
+        {
+            return false;
+        }
+
+        lock (state.Sync)
+        {
+            return state.Recent.Any(r => r.IsSelf && r.MessageId == message.ReplyToMessageId);
+        }
+    }
+
+    /// <summary>该会话当前是否处于活跃对话中（有活的会话）。纯图只有在活跃对话里才值得先入缓冲等后续用。</summary>
+    private bool IsInLiveConversation(string chatId)
+    {
+        if (!_chats.TryGetValue(chatId, out var state))
+        {
+            return false;
+        }
+
+        lock (state.Sync)
+        {
+            return state.Session is { State: SessionState.Active or SessionState.Summarizing } session
+                   && session.HasLiveContext;
+        }
     }
 
     private async Task CompletePureImageAsync(IncomingMessage message, Task<string?> ocrTask)
@@ -405,7 +481,380 @@ public sealed class ChatRuntime : IAsyncDisposable
         }
     }
 
-    /// <summary>入站文本通过闸门后的公共落库/入缓冲路径（OCR 纯图消息会晚一点走到这里）。</summary>
+    /// <summary>登记并启动一条消息的 DeepSeek 识图任务；同一消息只做一次，结果缓存在任务上。</summary>
+    private Task<string?> ScheduleVision(IncomingMessage message, EffectiveConfig cfg)
+    {
+        if (_vision is null || _visionCache is null || !_vision.IsAvailable || !cfg.ImageDsEnabled || message.Images.Count == 0)
+        {
+            return Task.FromResult<string?>(null);
+        }
+
+        if (_visionTasks.TryGetValue(message, out var existing))
+        {
+            return existing;
+        }
+
+        var task = Task.Run(() => RecognizeImagesWithVisionAsync(message, cfg));
+        _visionTasks.Add(message, task);
+        return task;
+    }
+
+    /// <summary>
+    /// 下载图片 → 指纹(SHA-256/MD5/格式) → 查缓存 → 未命中才调用 DeepSeek → 规范化/截断 → 写缓存。
+    /// 最多处理 image_ds_max_images 张，整条消息共用一个超时；任何一张失败就跳过这张，全部失败/超时则摘要为 null。
+    /// DS 模式下只有真正进入对话的图片才会走到这里（回复/背景/环境历史中的图片；@/回复机器人的纯图在入站时直接识图）。
+    /// </summary>
+    private async Task<string?> RecognizeImagesWithVisionAsync(IncomingMessage message, EffectiveConfig cfg)
+    {
+        var engine = _vision;
+        var cache = _visionCache;
+        if (engine is null || cache is null || !engine.IsAvailable || _adapter is not IInboundImageSource source)
+        {
+            return null;
+        }
+
+        var limit = Math.Max(1, cfg.ImageDsMaxImages);
+        var took = message.Images.Take(limit).ToArray();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1, cfg.ImageDsTimeoutMs)));
+        var model = cfg.ImageDsModel;
+        var detail = cfg.ImageDsDetail;
+        var maxChars = Math.Clamp(cfg.ImageDsMaxChars, 10, 200);
+        var prompt = VisionSummary.BuildPrompt(maxChars, cfg.ImageDsPrompt);
+        var profile = VisionSummary.BuildProfile(model, detail, maxChars, prompt);
+        var promptVersion = VisionSummary.PromptVersion + "-" + VisionSummary.PromptHash(prompt);
+        var summaries = new List<string>();
+        var hits = 0;
+        var calls = 0;
+        var skipped = 0;
+        var truncated = false;
+        try
+        {
+            foreach (var image in took)
+            {
+                cts.Token.ThrowIfCancellationRequested();
+
+                byte[]? bytes;
+                try
+                {
+                    bytes = await source.LoadImageAsync(image, cts.Token).WaitAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    skipped++;
+                    _log.LogDebug("[{Chat}] 入站图片下载失败：{Error}", Mask(message.ChatId), ex.Message);
+                    continue;
+                }
+
+                if (bytes is null || bytes.Length == 0)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var fingerprint = ImageFingerprint.Compute(bytes);
+                var now = _clock.UtcNow;
+                var nowUnix = now.ToUnixTimeSeconds();
+                var cacheKey = ImageFingerprint.BuildCacheKey(fingerprint.Sha256, profile);
+
+                if (!fingerprint.IsSupported)
+                {
+                    skipped++;
+                    LogVision(cache, new VisionLogEntry(message.ChatId, fingerprint.Sha256, cacheKey, profile,
+                        "unsupported", false, 0, 0, null, string.Empty, "不支持的图片格式：" + fingerprint.Format, nowUnix));
+                    continue;
+                }
+
+                // 1) 命中缓存：不调用 API、不计 token。
+                if (cfg.ImageCacheEnabled)
+                {
+                    var row = cache.Get(fingerprint.Sha256, profile);
+                    if (row is not null)
+                    {
+                        if (MatchBlockedKeyword(cfg.BlockedKeywords, row.Summary, out _))
+                        {
+                            skipped++;
+                            LogVision(cache, new VisionLogEntry(message.ChatId, fingerprint.Sha256, row.CacheKey, profile,
+                                "blocked", false, 0, 0, null, string.Empty, "缓存的识图摘要命中屏蔽词", nowUnix));
+                            continue;
+                        }
+
+                        cache.RecordHit(row.CacheKey, nowUnix);
+                        LogVision(cache, new VisionLogEntry(message.ChatId, fingerprint.Sha256, row.CacheKey, profile,
+                            "hit", false, 0, 0, row.LastLatencyMs, ClipForLog(row.Summary, 80), null, nowUnix));
+                        summaries.Add(row.Summary);
+                        truncated |= row.Summary.EndsWith(VisionSummary.TruncatedMarker, StringComparison.Ordinal);
+                        hits++;
+                        continue;
+                    }
+                }
+
+                // 2) 每日调用上限（命中缓存不计）。
+                if (cfg.ImageDsDailyMaxCalls > 0)
+                {
+                    var dayStart = new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, now.Offset);
+                    if (cache.CallsSince(dayStart) >= cfg.ImageDsDailyMaxCalls)
+                    {
+                        skipped++;
+                        LogVision(cache, new VisionLogEntry(message.ChatId, fingerprint.Sha256, cacheKey, profile,
+                            "limit", false, 0, 0, null, string.Empty, "已达每日识图调用上限", nowUnix));
+                        continue;
+                    }
+                }
+
+                // 3) 未命中：同一张图 + 同一档位并发时只调用一次。
+                var outcome = await GenerateVisionAsync(cache, engine, message.ChatId, fingerprint, bytes, cacheKey,
+                    profile, promptVersion, model, detail, maxChars, prompt, cfg, cts.Token).ConfigureAwait(false);
+                if (outcome.Ok && outcome.Text is not null)
+                {
+                    if (outcome.Called)
+                    {
+                        calls++;
+                    }
+                    else
+                    {
+                        hits++;
+                    }
+
+                    truncated |= outcome.Truncated;
+                    summaries.Add(outcome.Text);
+                }
+                else
+                {
+                    skipped++;
+                }
+            }
+
+            var combined = string.Join("\n", summaries);
+            message.ImageSummary = combined.Length == 0 ? null : combined;
+            _log.LogInformation(
+                "[{Chat}] DeepSeek 识图完成：识别 {Ok}/{Total} 张（缓存命中 {Hits}，实际调用 {Calls}，跳过/失败 {Skipped}），摘要 {Chars} 字{Trunc}",
+                Mask(message.ChatId), summaries.Count, took.Length, hits, calls, skipped, combined.Length,
+                truncated ? "（已截断）" : string.Empty);
+            return combined.Length == 0 ? null : combined;
+        }
+        catch (OperationCanceledException)
+        {
+            message.ImageSummary = null;
+            _log.LogInformation("[{Chat}] DeepSeek 识图超时/取消，按没有图片处理", Mask(message.ChatId));
+            return null;
+        }
+        catch (Exception ex)
+        {
+            message.ImageSummary = null;
+            _log.LogWarning("[{Chat}] DeepSeek 识图失败，按没有图片处理：{Error}", Mask(message.ChatId), ex.Message);
+            return null;
+        }
+    }
+
+    private sealed record VisionCallOutcome(
+        bool Ok,
+        string? Text,
+        string Result,
+        string? Error,
+        int PromptTokens,
+        int CompletionTokens,
+        int LatencyMs,
+        bool Truncated,
+        bool Called,
+        bool FromCache);
+
+    private void LogVision(VisionCacheStore cache, VisionLogEntry entry)
+    {
+        try
+        {
+            cache.Log(entry);
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug("识图记录写入失败：{Error}", ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 真正调用 DeepSeek 识图并写缓存；同一个（图片哈希 + 档位）并发时只调用一次，其余消息复用结果。
+    /// 创建者负责记一条 called=1 的日志；等待者成功时按命中缓存/共用调用记 called=0。
+    /// </summary>
+    private async Task<VisionCallOutcome> GenerateVisionAsync(
+        VisionCacheStore cache,
+        IVisionEngine engine,
+        string chatId,
+        ImageFingerprintInfo fingerprint,
+        byte[] bytes,
+        string cacheKey,
+        string profile,
+        string promptVersion,
+        string model,
+        string detail,
+        int maxChars,
+        string prompt,
+        EffectiveConfig cfg,
+        CancellationToken token)
+    {
+        var tcs = new TaskCompletionSource<VisionCallOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mine = _visionFlights.GetOrAdd(cacheKey, tcs.Task);
+        if (!ReferenceEquals(mine, tcs.Task))
+        {
+            // 别的消息正在识别同一张图：等它的结果，不再调用 API。
+            var shared = await mine.ConfigureAwait(false);
+            if (shared.Ok && shared.Text is not null)
+            {
+                var hitUnix = _clock.UtcNow.ToUnixTimeSeconds();
+                if (cfg.ImageCacheEnabled)
+                {
+                    cache.RecordHit(cacheKey, hitUnix);
+                    LogVision(cache, new VisionLogEntry(chatId, fingerprint.Sha256, cacheKey, profile, "hit", false,
+                        0, 0, shared.LatencyMs, ClipForLog(shared.Text, 80), null, hitUnix));
+                    return shared with { FromCache = true, Called = false };
+                }
+
+                LogVision(cache, new VisionLogEntry(chatId, fingerprint.Sha256, cacheKey, profile, "shared", false,
+                    0, 0, shared.LatencyMs, ClipForLog(shared.Text, 80), null, hitUnix));
+            }
+
+            return shared with { Called = false };
+        }
+
+        VisionCallOutcome outcome;
+        try
+        {
+            var request = new VisionRequest(bytes, fingerprint.ContentType, model, prompt, detail,
+                VisionSummary.MaxTokensFor(maxChars));
+            var read = await engine.DescribeAsync(request, token).ConfigureAwait(false);
+            if (!read.Ok)
+            {
+                outcome = new VisionCallOutcome(false, null, "failed", read.Error ?? "识图失败",
+                    read.PromptTokens, read.CompletionTokens, read.LatencyMs, false, true, false);
+            }
+            else
+            {
+                var normalized = VisionSummary.NormalizeAndTruncate(read.Text, maxChars);
+                if (normalized.IsEmpty)
+                {
+                    outcome = new VisionCallOutcome(false, null, "empty", "识图结果为空",
+                        read.PromptTokens, read.CompletionTokens, read.LatencyMs, false, true, false);
+                }
+                else if (MatchBlockedKeyword(cfg.BlockedKeywords, normalized.Text, out var blocked))
+                {
+                    outcome = new VisionCallOutcome(false, null, "blocked", $"识图摘要命中屏蔽词「{blocked}」",
+                        read.PromptTokens, read.CompletionTokens, read.LatencyMs, normalized.Truncated, true, false);
+                }
+                else
+                {
+                    outcome = new VisionCallOutcome(true, normalized.Text, "ok", null,
+                        read.PromptTokens, read.CompletionTokens, read.LatencyMs, normalized.Truncated, true, false);
+                    if (cfg.ImageCacheEnabled)
+                    {
+                        var created = _clock.UtcNow.ToUnixTimeSeconds();
+                        cache.Save(
+                            new VisionCacheEntry(cacheKey, fingerprint.Sha256, fingerprint.Md5, profile, "deepseek",
+                                model, detail, maxChars, promptVersion, normalized.Text, normalized.Text.Length,
+                                fingerprint.ContentType, fingerprint.Width, fingerprint.Height, fingerprint.ByteSize,
+                                read.PromptTokens, read.CompletionTokens, read.LatencyMs, created),
+                            cfg.ImageCacheStoreImage ? bytes : null,
+                            fingerprint.Extension);
+                        cache.Cleanup(cfg.ImageCacheTtlDays, cfg.ImageCacheMaxEntries, cfg.ImageCacheMaxMb, _clock.UtcNow);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = new VisionCallOutcome(false, null, "timeout", "识图超时或已取消", 0, 0, 0, false, true, false);
+        }
+        catch (Exception ex)
+        {
+            outcome = new VisionCallOutcome(false, null, "failed", ex.Message, 0, 0, 0, false, true, false);
+        }
+
+        var logUnix = _clock.UtcNow.ToUnixTimeSeconds();
+        LogVision(cache, new VisionLogEntry(chatId, fingerprint.Sha256, cacheKey, profile, outcome.Result, outcome.Called,
+            outcome.PromptTokens, outcome.CompletionTokens, outcome.LatencyMs,
+            outcome.Text is null ? string.Empty : ClipForLog(outcome.Text, 80), outcome.Error, logUnix));
+
+        tcs.TrySetResult(outcome);
+        _visionFlights.TryRemove(new KeyValuePair<string, Task<VisionCallOutcome>>(cacheKey, tcs.Task));
+        return outcome;
+    }
+
+    /// <summary>
+    /// 只在消息真正进入本轮对话（要回复、并入环境历史或作为背景）之前，才对其中带图片的消息调用 DS 识图。
+    /// 入站阶段不再识图；同一消息已有任务/结果会复用。等待识图真正完成（单条任务自带 image_ds_timeout_ms 超时），
+    /// 这样摘要才能进入这次对话，不会出现“调了 API 但回复里没用上”的白花 token。
+    /// </summary>
+    private async Task PrepareVisionForConversationAsync(IEnumerable<IncomingMessage> messages, EffectiveConfig cfg)
+    {
+        if (_vision is null || _visionCache is null || !_vision.IsAvailable || !cfg.ImageDsEnabled)
+        {
+            return;
+        }
+
+        var tasks = new List<Task<string?>>();
+        var seen = new HashSet<IncomingMessage>();
+        foreach (var message in messages)
+        {
+            if (!seen.Add(message) || message.IsSelf || message.Images.Count == 0)
+            {
+                continue;
+            }
+
+            var task = ScheduleVision(message, cfg);
+            if (!task.IsCompleted)
+            {
+                tasks.Add(task);
+            }
+        }
+
+        if (tasks.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.WhenAll(tasks)
+                .WaitAsync(TimeSpan.FromMilliseconds(Math.Max(1, cfg.ImageDsTimeoutMs) + 500), _cts.Token)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // 极端情况下任务自身的超时未触发（例如调度延迟）：本轮按未识别处理，不阻塞对话。
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private void CleanupVisionCache()
+    {
+        if (_visionCache is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var cfg = _config.ForChat(string.Empty);
+            var removed = _visionCache.Cleanup(cfg.ImageCacheTtlDays, cfg.ImageCacheMaxEntries, cfg.ImageCacheMaxMb, _clock.UtcNow);
+            if (removed > 0)
+            {
+                _log.LogInformation("识图缓存清理：删除 {Count} 条缓存并删除对应预览图片", removed);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning("识图缓存启动清理失败：{Error}", ex.Message);
+        }
+    }
+
+    /// <summary>入站文本通过闸门后的公共落库/入缓冲路径（OCR/DS 识图的纯图消息会晚一点走到这里）。</summary>
     private Task IngestAsync(IncomingMessage message)
     {
         var cfg = _config.ForChat(message.ChatId);
@@ -488,7 +937,69 @@ public sealed class ChatRuntime : IAsyncDisposable
         list.Insert(index, message);
     }
 
-    /// <summary>`名字=XXX`：直接改档案并回一句，不调用模型、不进历史。没有档案时按 open_id 建档。</summary>
+    /// <summary>
+    /// 聊天指令分发。指令消息直接处理并回一句，不调用模型、不进历史。
+    /// 新增指令时在 <see cref="ChatCommands.All"/> 登记说明，并在这里加分支。
+    /// </summary>
+    private async Task HandleCommandAsync(IncomingMessage message, ChatCommand command)
+    {
+        try
+        {
+            switch (command.Name)
+            {
+                case ChatCommands.Name:
+                    if (string.IsNullOrWhiteSpace(command.Arguments))
+                    {
+                        await SendCommandReplyAsync(message, "用法：#名字 新名字（2–6 个字）");
+                        return;
+                    }
+
+                    await HandleNameCommandAsync(message, command.Arguments);
+                    return;
+
+                case ChatCommands.Menu:
+                    await SendCommandReplyAsync(message, ChatCommands.BuildMenu());
+                    return;
+
+                case ChatCommands.Stats:
+                    await HandleStatsCommandAsync(message);
+                    return;
+
+                default:
+                    await SendCommandReplyAsync(message, "未知指令，发送 #菜单 查看全部指令");
+                    return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 关闭中
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "[{Chat}] 指令执行失败：#{Command}", Mask(message.ChatId), command.Name);
+        }
+    }
+
+    /// <summary>`#统计`：读取全部聊天的本地日志，回复今日与累计的调用次数、Token 用量等。</summary>
+    private async Task HandleStatsCommandAsync(IncomingMessage message)
+    {
+        var localNow = _clock.UtcNow.ToLocalTime();
+        var todayStart = new DateTimeOffset(localNow.Year, localNow.Month, localNow.Day, 0, 0, 0, localNow.Offset)
+            .ToUnixTimeSeconds();
+        var today = _requestLog.SummarizeUsage(todayStart);
+        var all = _requestLog.SummarizeUsage(0);
+        var cost = UsageCostEstimator.Estimate(_requestLog.ListUsageForCost(), todayStart);
+        var searchUsage = SearchUsageEstimator.Estimate(_toolTraces.ListSearchUsageRows(), todayStart);
+        var visionRows = _visionCache?.ListUsageRows() ?? Array.Empty<VisionUsageRow>();
+        var visionUsage = VisionUsageEstimator.Estimate(visionRows,
+            _visionCache?.CountCache(null, null) ?? 0, todayStart);
+
+        await SendCommandReplyAsync(message,
+            UsageReport.Build(localNow, today, all, cost, searchUsage, visionUsage));
+        _log.LogInformation("[{Chat}] 收到统计指令", Mask(message.ChatId));
+    }
+
+    /// <summary>`#名字 新名字`：直接改档案并回一句，不调用模型、不进历史。没有档案时按 open_id 建档。</summary>
     private async Task HandleNameCommandAsync(IncomingMessage message, string requestedName)
     {
         try
@@ -839,7 +1350,7 @@ public sealed class ChatRuntime : IAsyncDisposable
             if (!outcome.Triggered)
             {
                 // 会话已经开起来了，那群里说的话就应该进对话——不然它每回一次就"失忆"一次。
-                CaptureAmbient(state, batch, triggerContext, cfg);
+                await CaptureAmbientAsync(state, batch, triggerContext, cfg).ConfigureAwait(false);
                 _log.LogInformation("[{Chat}] 不回：{Reason}", Mask(state.ChatId), outcome.Reason);
                 return;
             }
@@ -877,7 +1388,7 @@ public sealed class ChatRuntime : IAsyncDisposable
     /// </para>
     /// <para>用 <see cref="TurnKind.Ambient"/> 记账：进历史但<b>不计轮次</b>，避免话多的群几分钟就把会话撑到轮换。</para>
     /// </summary>
-    private void CaptureAmbient(ChatState state, IReadOnlyList<IncomingMessage> batch, TriggerContext context,
+    private async Task CaptureAmbientAsync(ChatState state, IReadOnlyList<IncomingMessage> batch, TriggerContext context,
         EffectiveConfig cfg)
     {
         // 开了"主动接话节拍"时，这批消息要留着等节拍一次性喂给模型，不能现在就并进历史。
@@ -897,13 +1408,19 @@ public sealed class ChatRuntime : IAsyncDisposable
             return;
         }
 
-        // 纯表情/空内容（既没有可读文字也没有可读 OCR）不值得占历史位。
-        if (batch.All(m => !TriggerEngine.IsMeaningful(m, cfg.ImageOcrEnabled)))
+        // 这批消息确定要并入环境历史后才识图；没有进入对话的图片不会调用 DS API。
+        if (cfg.ImageDsEnabled)
+        {
+            await PrepareVisionForConversationAsync(batch, cfg).ConfigureAwait(false);
+        }
+
+        // 纯表情/空内容（既没有可读文字，也没有可读 OCR / DS 识图摘要）不值得占历史位。
+        if (batch.All(m => !TriggerEngine.IsMeaningful(m, cfg.ImageOcrEnabled, cfg.ImageDsEnabled)))
         {
             return;
         }
 
-        var tail = BuildTail(state, batch, Array.Empty<IncomingMessage>(),
+        var tail = BuildTail(state, session, batch, Array.Empty<IncomingMessage>(),
             Array.Empty<PersonRow>(), Array.Empty<EventRow>(), cfg, firstTurn: session.Turns.Count == 0);
         AppendTurn(state, session, new SessionTurn("user", tail.Text, TurnKind.Ambient));
         session.Touch(_clock.UtcNow);
@@ -1034,6 +1551,7 @@ public sealed class ChatRuntime : IAsyncDisposable
     {
         var now = _clock.UtcNow;
         await WaitForOcrAsync(batch.Concat(background), cfg).ConfigureAwait(false);
+        await PrepareVisionForConversationAsync(batch.Concat(background), cfg).ConfigureAwait(false);
 
         // 前缀守护（文档 8.2）：冻结副本一旦被改动，后面每一轮都在为"永不命中"付全价。
         if (cfg.PrefixDriftAlert)
@@ -1047,7 +1565,7 @@ public sealed class ChatRuntime : IAsyncDisposable
         }
 
         var (extraPersons, extraEvents) = BuildSupplement(state, batch, cfg);
-        var tail = BuildTail(state, batch, background, extraPersons, extraEvents, cfg,
+        var tail = BuildTail(state, session, batch, background, extraPersons, extraEvents, cfg,
             firstTurn: session.Turns.Count == 0);
         if (tail.ScrubbedIds > 0)
         {
@@ -1565,12 +2083,37 @@ public sealed class ChatRuntime : IAsyncDisposable
         return (persons, events);
     }
 
-    private PromptTail BuildTail(ChatState state, IReadOnlyList<IncomingMessage> batch,
+    private PromptTail BuildTail(ChatState state, Session session, IReadOnlyList<IncomingMessage> batch,
         IReadOnlyList<IncomingMessage> background, IReadOnlyList<PersonRow> extraPersons,
         IReadOnlyList<EventRow> extraEvents, EffectiveConfig cfg, bool firstTurn)
     {
-        var tailMessages = batch.Select(m => new TailMessage(LabelOfLocked(state, m), FormatContent(m, cfg))).ToArray();
-        var backgroundMessages = background.Select(m => new TailMessage(LabelOfLocked(state, m), FormatContent(m, cfg))).ToArray();
+        // “AI 识图，可能有误”每个会话只提示一次：先看历史里有没有完整标签，本轮再按实际渲染顺序
+        // （背景在前、本轮消息在后）只给第一条图片摘要带提示，其余用短标签。
+        var disclaimerShown = session.Turns.Any(t =>
+            t.Content.Contains(VisionSummary.PromptLabel, StringComparison.Ordinal));
+
+        string FormatNext(IncomingMessage message)
+        {
+            var useFullLabel = !disclaimerShown;
+            var content = FormatContent(message, cfg, useFullLabel);
+            if (useFullLabel && cfg.ImageDsEnabled && !string.IsNullOrWhiteSpace(message.ImageSummary))
+            {
+                disclaimerShown = true;
+            }
+
+            return content;
+        }
+
+        var backgroundMessages = background
+            .Where(m => TriggerEngine.IsMeaningful(m, cfg.ImageOcrEnabled, cfg.ImageDsEnabled))
+            .Select(m => new TailMessage(LabelOfLocked(state, m), FormatNext(m)))
+            .ToArray();
+
+        // 仍没有任何可读内容的消息（例如会话活跃时先入缓冲、但识图失败/超时的纯图）不进模型上下文。
+        var tailMessages = batch
+            .Where(m => TriggerEngine.IsMeaningful(m, cfg.ImageOcrEnabled, cfg.ImageDsEnabled))
+            .Select(m => new TailMessage(LabelOfLocked(state, m), FormatNext(m)))
+            .ToArray();
 
         return _assembler.BuildTail(new PromptTailContext(
             state.ChatId,
@@ -1586,22 +2129,37 @@ public sealed class ChatRuntime : IAsyncDisposable
     }
 
     /// <summary>
-    /// 让模型看到的单条消息内容：人打的文字 + OCR 块（如果已识别出可读文字）。
-    /// OCR 块明确标注“可能有误”，只进动态尾部/历史，绝不进冻结前缀；
-    /// OCR 文字不参与关键词/疑问句等触发启发式（TriggerEngine 只看 Content）。
+    /// 让模型看到的单条消息内容：人打的文字 + OCR 块或 DS 识图摘要（按当前模式）。
+    /// OCR 每次标注“可能有误”；DS 识图每个会话只在第一次出现时标注，后续用短标签。两者都只进动态尾部/历史，绝不进冻结前缀；
+    /// 也不参与关键词/疑问句等触发启发式（TriggerEngine 只看 Content）。
     /// </summary>
-    private static string FormatContent(IncomingMessage message, EffectiveConfig cfg)
+    private static string FormatContent(IncomingMessage message, EffectiveConfig cfg, bool includeVisionDisclaimer)
     {
         var ocr = cfg.ImageOcrEnabled ? message.OcrText : null;
-        if (string.IsNullOrWhiteSpace(ocr))
+        var summary = cfg.ImageDsEnabled ? message.ImageSummary : null;
+        if (string.IsNullOrWhiteSpace(ocr) && string.IsNullOrWhiteSpace(summary))
         {
             return message.Content;
         }
 
+        var parts = new List<string>();
         var typed = TriggerEngine.IsOnlyNoise(message.Content) ? string.Empty : message.Content;
-        return typed.Length == 0
-            ? ImageTextProcessor.PromptLabel + "\n" + ocr
-            : typed + "\n" + ImageTextProcessor.PromptLabel + "\n" + ocr;
+        if (typed.Length > 0)
+        {
+            parts.Add(typed);
+        }
+
+        if (!string.IsNullOrWhiteSpace(ocr))
+        {
+            parts.Add(ImageTextProcessor.PromptLabel + "\n" + ocr);
+        }
+
+        if (!string.IsNullOrWhiteSpace(summary))
+        {
+            parts.Add((includeVisionDisclaimer ? VisionSummary.PromptLabel : VisionSummary.ShortLabel) + "\n" + summary);
+        }
+
+        return string.Join("\n", parts);
     }
 
     private async Task<bool> DeliverAsync(ChatState state, ReplyPlan plan, string? mentionOpenId, string idemKey,

@@ -120,15 +120,21 @@ public sealed record IncomingMessage
 
     /// <summary>
     /// 本条消息附带的图片引用（平台原样下发，不含识别结果）。
-    /// 只有开启图片 OCR 且 OCR 成功时才真正产生 token；图片本身永远不进 prompt。
+    /// 只有开启图片识别（OCR 或 DS 识图）且识别成功时才真正产生 token；图片本身永远不进 prompt。
     /// </summary>
     public IReadOnlyList<IncomingImage> Images { get; init; } = Array.Empty<IncomingImage>();
 
     /// <summary>
-    /// 运行时异步识别出的图片文字（已规范化、截断）。只用于在动态尾部让模型看到，不参与
+    /// 运行时异步识别出的图片文字（OCR 模式，已规范化、截断）。只用于在动态尾部让模型看到，不参与
     /// 关键词/疑问句触发判定，也不会进入冻结前缀。识别失败时保持 null。
     /// </summary>
     public string? OcrText { get; set; }
+
+    /// <summary>
+    /// 运行时用 DeepSeek 识图得到的图片内容摘要（DS 模式，已规范化、截断）。
+    /// 与 <see cref="OcrText"/> 同一口径：只进动态尾部/历史、不进冻结前缀、不驱动关键词/疑问句；失败保持 null。
+    /// </summary>
+    public string? ImageSummary { get; set; }
 }
 
 public sealed record SessionTurn(string Role, string Content, TurnKind Kind = TurnKind.History)

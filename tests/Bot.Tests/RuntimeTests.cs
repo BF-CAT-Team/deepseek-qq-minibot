@@ -2,6 +2,7 @@ using Bot.Core.Config;
 using Bot.Core.Memory;
 using Bot.Core.Runtime;
 using Bot.Core.Text;
+using Bot.Core.Vision;
 
 namespace Bot.Tests;
 
@@ -664,7 +665,7 @@ public sealed class RuntimeTests
     {
         await using var h = new Harness();
 
-        await h.SendAsync("名字=寒阳", mention: true);
+        await h.SendAsync("#名字 寒阳", mention: true);
 
         Assert.Empty(h.Model.Requests);
         Assert.Equal(0, h.Db.ScalarLong("SELECT COUNT(*) FROM message"));
@@ -683,15 +684,15 @@ public sealed class RuntimeTests
     {
         await using var h = new Harness();
 
-        await h.SendAsync("名字=寒", mention: true);
+        await h.SendAsync("#名字 寒", mention: true);
         Assert.Contains("2–6", h.Adapter.Sent[^1].Content);
         Assert.Null(h.Identity.GetPersonByOpenId(Harness.UserOpenId));
 
-        await h.SendAsync("名字=六六大顺好运来", mention: true);
+        await h.SendAsync("#名字 六六大顺好运来", mention: true);
         Assert.Contains("2–6", h.Adapter.Sent[^1].Content);
         Assert.Null(h.Identity.GetPersonByOpenId(Harness.UserOpenId));
 
-        await h.SendAsync("名字=寒阳", mention: true);
+        await h.SendAsync("#名字 寒阳", mention: true);
         var person = h.Identity.GetPersonByOpenId(Harness.UserOpenId);
         Assert.NotNull(person);
         Assert.Equal("寒阳", person!.Name);
@@ -702,20 +703,213 @@ public sealed class RuntimeTests
     {
         await using var h = new Harness();
 
-        await h.SendAsync("名字=路人A", mention: true);
+        await h.SendAsync("#名字 路人A", mention: true);
         Assert.Null(h.Identity.GetPersonByOpenId(Harness.UserOpenId));
         Assert.Contains("名字没改成", h.Adapter.Sent[^1].Content);
 
-        await h.SendAsync("名字=寒阳", openId: "open-a", mention: true);
+        await h.SendAsync("#名字 寒阳", openId: "open-a", mention: true);
         var first = h.Identity.GetPersonByOpenId("open-a");
         Assert.NotNull(first);
         Assert.Equal("寒阳", first!.Name);
 
-        await h.SendAsync("名字=寒阳", openId: "open-b", mention: true);
+        await h.SendAsync("#名字 寒阳", openId: "open-b", mention: true);
         var second = h.Identity.GetPersonByOpenId("open-b");
         Assert.NotNull(second);
         Assert.Equal(string.Empty, second!.Name);
         Assert.Contains("已经", h.Adapter.Sent[^1].Content);
+    }
+
+    [Theory]
+    [InlineData("#名字 寒阳", "名字", "寒阳")]
+    [InlineData("#名字   寒阳", "名字", "寒阳")]
+    [InlineData("＃菜单", "菜单", "")]
+    [InlineData("@机器人 #名字 寒阳", "名字", "寒阳")]
+    public void ChatCommands_ParseUnifiedFormat(string content, string name, string arguments)
+    {
+        Assert.True(ChatCommands.TryParse(content, out var command));
+        Assert.Equal(name, command.Name);
+        Assert.Equal(arguments, command.Arguments);
+    }
+
+    [Theory]
+    [InlineData("名字=寒阳")]
+    [InlineData("# 名字 寒阳")]
+    [InlineData("#")]
+    [InlineData("普通聊天 #菜单")]
+    [InlineData("")]
+    public void ChatCommands_RejectNonCommandMessages(string content)
+    {
+        Assert.False(ChatCommands.TryParse(content, out _));
+    }
+
+    [Fact]
+    public async Task MenuCommand_ListsAllRegisteredCommands_WithoutCallingModel()
+    {
+        await using var h = new Harness();
+
+        await h.SendAsync("#菜单", mention: true);
+
+        Assert.Empty(h.Model.Requests);
+        Assert.Equal(0, h.Db.ScalarLong("SELECT COUNT(*) FROM message"));
+        Assert.Equal(0, h.Db.ScalarLong("SELECT COUNT(*) FROM session"));
+        Assert.Single(h.Adapter.Sent);
+        var menu = h.Adapter.Sent[0].Content;
+        Assert.Contains("可用指令", menu);
+        foreach (var spec in ChatCommands.All)
+        {
+            Assert.Contains(spec.Usage, menu);
+        }
+
+        Assert.NotNull(h.Adapter.Sent[0].ReplyToMessageId);
+    }
+
+    [Fact]
+    public async Task StatsCommand_ReportsTodayAndAllTotals_WithoutCallingModel()
+    {
+        await using var h = new Harness();
+        var localNow = h.Clock.UtcNow.ToLocalTime();
+        var todayStart = new DateTimeOffset(localNow.Year, localNow.Month, localNow.Day, 0, 0, 0, localNow.Offset)
+            .ToUnixTimeSeconds();
+
+        void AddRequest(string id, string kind, long sentAt, string? error = null, int? prompt = null,
+            int? hit = null, int? miss = null, int? completion = null, int? latency = null)
+        {
+            h.Db.Exec(
+                """
+                INSERT INTO request_log(request_id, session_id, chat_id, seq, kind, model, sent_at, prefix_hash,
+                    prompt_tokens, cache_hit_tokens, cache_miss_tokens, completion_tokens, latency_ms, send_confirmed, error_code)
+                VALUES(@id, 's1', 'c1', 0, @kind, 'deepseek-flash', @sent, '', @p, @h, @m, @c, @l, 0, @e)
+                """,
+                ("@id", id), ("@kind", kind), ("@sent", sentAt), ("@p", prompt), ("@h", hit), ("@m", miss),
+                ("@c", completion), ("@l", latency), ("@e", error));
+        }
+
+        void AddTrace(string status, long at)
+        {
+            h.Db.Exec(
+                "INSERT INTO tool_trace(session_id, chat_id, seq, status, created_at) VALUES('s1','c1',1,@st,@at)",
+                ("@st", status), ("@at", at));
+        }
+
+        // 今日：一次普通对话 + 一次总结 + 一次失败调用；一次成功的联网搜索。
+        AddRequest("today-chat", "chat", todayStart + 100, prompt: 100, hit: 60, miss: 40, completion: 20, latency: 1000);
+        AddRequest("today-summary", "summary", todayStart + 200, prompt: 50, hit: 20, completion: 10, latency: 500);
+        AddRequest("today-failed", "chat", todayStart + 300, error: "E_TIMEOUT", latency: 3000);
+        AddTrace("success", todayStart + 150);
+
+        // 昨天：一次对话；一次失败的联网搜索。
+        AddRequest("yesterday-chat", "chat", todayStart - 3600, prompt: 1000, hit: 500, miss: 500, completion: 200, latency: 2000);
+        AddTrace("failed", todayStart - 3600);
+
+        await h.SendAsync("#统计", mention: true);
+
+        Assert.Empty(h.Model.Requests);
+        Assert.Equal(0, h.Db.ScalarLong("SELECT COUNT(*) FROM message"));
+        Assert.Single(h.Adapter.Sent);
+        var report = h.Adapter.Sent[0].Content;
+        Assert.Contains("今日：调用 3 次（对话 2 / 总结 1 / 失败 1）", report);
+        Assert.Contains("平均延迟 1.5 秒", report);
+        Assert.Contains("Token 180 = 输入 150 + 输出 30", report);
+        Assert.Contains("缓存命中 80（53.3%），未命中 70", report);
+        Assert.Contains("累计：调用 4 次（对话 3 / 总结 1 / 失败 1）", report);
+        Assert.Contains("平均延迟 1.6 秒", report);
+        Assert.Contains("Token 1,380 = 输入 1,150 + 输出 230", report);
+        Assert.Contains("缓存命中 580（50.4%），未命中 570", report);
+        Assert.Contains("联网搜索：今日 1 次 · 累计 2 次", report);
+        Assert.Contains("累计 Token 仅含 0/2 次有分段用量的搜索", report);
+        Assert.Contains("DS识图：今日 0 次 · 累计 0 次", report);
+        Assert.Contains("已缓存 0 条", report);
+        Assert.Contains("费用估算（含识图与搜索费，按官方当前牌价，仅供参考；deepseek-chat 按 Flash 计）：", report);
+        Assert.Contains("今日 ¥", report);
+        Assert.Contains("累计 ¥", report);
+        Assert.Contains("模型高峰 ¥", report);
+        Assert.Contains("模型低谷 ¥", report);
+        Assert.Contains("搜索费 ¥", report);
+        Assert.DoesNotContain("未识别模型", report);
+        Assert.NotNull(h.Adapter.Sent[0].ReplyToMessageId);
+    }
+
+    [Fact]
+    public async Task StatsCommand_ReportsSearchAndVisionUsageAndCache()
+    {
+        await using var h = new Harness();
+        var localNow = h.Clock.UtcNow.ToLocalTime();
+        var todayStart = new DateTimeOffset(localNow.Year, localNow.Month, localNow.Day, 0, 0, 0, localNow.Offset)
+            .ToUnixTimeSeconds();
+        var at = todayStart + 100;
+
+        const string usageJson = """
+            {"decision":{"promptTokens":500,"cacheHitTokens":0,"cacheMissTokens":500,"completionTokens":50,"model":"deepseek-flash"},
+             "summary":{"promptTokens":1000,"cacheHitTokens":0,"cacheMissTokens":1000,"completionTokens":100,"model":"deepseek-flash"},
+             "final":{"promptTokens":1000,"cacheHitTokens":1000,"cacheMissTokens":0,"completionTokens":0,"model":"deepseek-flash"}}
+            """;
+        h.Db.Exec(
+            """
+            INSERT INTO tool_trace(session_id, chat_id, seq, attempt, status, usage_json, created_at)
+            VALUES('s1', 'c1', 1, 1, 'success', @u, @at)
+            """,
+            ("@u", usageJson), ("@at", at));
+        h.VisionCache.Log(new VisionLogEntry("c1", "sha", "key", "deepseek-flash|low|30|v1-x",
+            "ok", true, 1000, 100, 400, "摘要", null, at));
+        h.Db.Exec(
+            """
+            INSERT INTO vision_cache(cache_key, sha256, md5, profile, summary, created_at)
+            VALUES('key', 'sha', 'md5', 'deepseek-flash|low|30|v1-x', '摘要', @at)
+            """,
+            ("@at", at));
+
+        await h.SendAsync("#统计", mention: true);
+
+        Assert.Empty(h.Model.Requests);
+        Assert.Single(h.Adapter.Sent);
+        var report = h.Adapter.Sent[0].Content;
+        Assert.Contains("联网搜索：今日 1 次 · 累计 1 次", report);
+        Assert.Contains("额外消耗：今日 2,100 Token / ¥0.0064 · 累计 2,100 Token / ¥0.0064（含搜索费）", report);
+        Assert.Contains("DS识图：今日 1 次 · 累计 1 次", report);
+        Assert.Contains("缓存命中：今日 0 次 · 累计 0 次 · 已缓存 1 条", report);
+        Assert.Contains("识图消耗：今日 1,100 Token / ¥0.0014 · 累计 1,100 Token / ¥0.0014", report);
+        Assert.Contains("费用估算（含识图与搜索费", report);
+        Assert.DoesNotContain("累计 Token 仅含", report);
+    }
+
+    [Fact]
+    public async Task NameCommand_WithoutArgument_ShowsUsage()
+    {
+        await using var h = new Harness();
+
+        await h.SendAsync("#名字", mention: true);
+
+        Assert.Empty(h.Model.Requests);
+        Assert.Null(h.Identity.GetPersonByOpenId(Harness.UserOpenId));
+        Assert.Single(h.Adapter.Sent);
+        Assert.Contains("用法：#名字", h.Adapter.Sent[0].Content);
+    }
+
+    [Fact]
+    public async Task UnknownCommand_HintsAtMenu()
+    {
+        await using var h = new Harness();
+
+        await h.SendAsync("#不存在的指令", mention: true);
+
+        Assert.Empty(h.Model.Requests);
+        Assert.Equal(0, h.Db.ScalarLong("SELECT COUNT(*) FROM message"));
+        Assert.Single(h.Adapter.Sent);
+        Assert.Contains("#菜单", h.Adapter.Sent[0].Content);
+    }
+
+    [Fact]
+    public async Task OldNameEqualsFormat_IsNoLongerACommand()
+    {
+        await using var h = new Harness();
+        h.Model.Reply = _ => "嗯？";
+
+        var reply = await h.TurnAsync("名字=寒阳", mention: true);
+
+        Assert.NotNull(reply);
+        Assert.NotEmpty(h.Model.Requests);
+        var person = h.Identity.GetPersonByOpenId(Harness.UserOpenId);
+        Assert.NotEqual("寒阳", person?.Name);
     }
 
     [Fact]
@@ -738,7 +932,7 @@ public sealed class RuntimeTests
         var eventId = h.Events.Add(new EventDraft("昨天", null, Harness.ChatId,
             "群友01约周五吃火锅", new[] { "群友01", "火锅" }, new[] { personId }), "b1", "test");
 
-        await h.SendAsync("名字=寒阳", openId: "open-1", mention: true);
+        await h.SendAsync("#名字 寒阳", openId: "open-1", mention: true);
 
         var updated = h.Identity.GetPerson(personId);
         Assert.NotNull(updated);

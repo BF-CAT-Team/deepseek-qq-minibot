@@ -10,7 +10,7 @@
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <Company>ChatBot</Company>
     <Product>ChatBot</Product>
-    <Version>1.2.0</Version>
+    <Version>0.2.1</Version>
   </PropertyGroup>
 
 </Project>

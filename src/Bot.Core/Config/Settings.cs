@@ -201,6 +201,7 @@ public static class SettingsStore
 
             // reply_length 从"极简/简短/标准"改成数值：旧配置不迁移的话会落回默认值 + 一条告警。
             MigrateLegacyReplyLength(settings.Parameters);
+            MigrateLegacyImageRecognition(settings.Parameters);
             RemoveObsoleteParameters(settings.Parameters);
             if (string.IsNullOrWhiteSpace(settings.Connection.Type))
             {
@@ -210,6 +211,7 @@ public static class SettingsStore
             foreach (var chat in settings.Chats.Values)
             {
                 MigrateLegacyReplyLength(chat.Parameters);
+                MigrateLegacyImageRecognition(chat.Parameters);
                 RemoveObsoleteParameters(chat.Parameters);
             }
 
@@ -235,10 +237,33 @@ public static class SettingsStore
         }
     }
 
+    /// <summary>
+    /// 旧版只有 image_ocr_enabled 布尔开关；现在统一成三选一的 image_recognition_mode。
+    /// 旧配置 true → ocr，false/缺失 → off（默认）；群级覆盖也同样迁移。
+    /// </summary>
+    private static void MigrateLegacyImageRecognition(JsonObject? parameters)
+    {
+        if (parameters is null)
+        {
+            return;
+        }
+
+        if (!parameters.ContainsKey("image_recognition_mode")
+            && parameters["image_ocr_enabled"] is JsonValue value
+            && value.TryGetValue<bool>(out var enabled))
+        {
+            parameters["image_recognition_mode"] = enabled ? "ocr" : "off";
+        }
+
+        parameters.Remove("image_ocr_enabled");
+    }
+
     /// <summary>已删除的参数从旧配置里移除，避免启动时刷"未知参数"告警。</summary>
     private static void RemoveObsoleteParameters(JsonObject? parameters)
     {
         parameters?.Remove("person_materialize_min_msgs");
+        // DS 识图改为“只在对话组装时识别并等完成”，不再需要单独的等待宽限参数。
+        parameters?.Remove("image_ds_wait_ms");
     }
 
     public static void Save(string path, AppSettings settings)
@@ -454,9 +479,22 @@ public sealed class EffectiveConfig
     /// </summary>
     public bool StickerActiveWhenNoMsg => Params.GetBool("sticker_active_when_no_msg");
 
-    // ---- 图片 OCR ----
-    /// <summary>可选的入站图片 OCR 注入开关；默认关闭。只影响动态尾部，不参与前缀缓存。</summary>
-    public bool ImageOcrEnabled => Params.GetBool("image_ocr_enabled");
+    // ---- 图片识别 ----
+    /// <summary>图片识别方式：off / ocr / ds。旧配置的 image_ocr_enabled 已在读取时迁移。</summary>
+    public string ImageRecognitionMode
+    {
+        get
+        {
+            var mode = Params.GetString("image_recognition_mode");
+            return mode is "ocr" or "ds" ? mode : "off";
+        }
+    }
+
+    /// <summary>当前是否启用本地 Windows OCR（只影响动态尾部，不参与前缀缓存）。</summary>
+    public bool ImageOcrEnabled => ImageRecognitionMode == "ocr";
+
+    /// <summary>当前是否启用 DeepSeek 识图；开启时只识别真正进入对话的图片（回复/背景/环境历史；@/回复机器人的纯图直接识图）。</summary>
+    public bool ImageDsEnabled => ImageRecognitionMode == "ds";
 
     /// <summary>每张图片 OCR 文字上限（规范化后的字符数），超出截断。</summary>
     public int ImageOcrMaxChars => Params.GetInt("image_ocr_max_chars");
@@ -466,6 +504,49 @@ public sealed class EffectiveConfig
 
     /// <summary>单条消息的图片下载 + OCR 超时（毫秒）。</summary>
     public int ImageOcrTimeoutMs => Params.GetInt("image_ocr_timeout_ms");
+
+    /// <summary>DS 识图模型；空时回退 deepseek-flash。</summary>
+    public string ImageDsModel
+    {
+        get
+        {
+            var model = Params.GetString("image_ds_model").Trim();
+            return model.Length == 0 ? "deepseek-flash" : model;
+        }
+    }
+
+    /// <summary>每张图片识图摘要的最大字数（提示词约束 + 程序硬截断）。</summary>
+    public int ImageDsMaxChars => Params.GetInt("image_ds_max_chars");
+
+    /// <summary>图片细节级别：low（缩到 512×512）或 original。</summary>
+    public string ImageDsDetail => Params.GetString("image_ds_detail") == "original" ? "original" : "low";
+
+    /// <summary>每条消息最多识别几张图片。</summary>
+    public int ImageDsMaxImages => Params.GetInt("image_ds_max_images");
+
+    /// <summary>单条消息的图片下载 + 识图超时（毫秒）。</summary>
+    public int ImageDsTimeoutMs => Params.GetInt("image_ds_timeout_ms");
+
+    /// <summary>每天最多真正调用多少次 DS 识图（0=不限）。</summary>
+    public int ImageDsDailyMaxCalls => Params.GetInt("image_ds_daily_max_calls");
+
+    /// <summary>自定义识图提示词；空=内置默认。</summary>
+    public string ImageDsPrompt => Params.GetString("image_ds_prompt");
+
+    /// <summary>是否按图片哈希 + 参数档位缓存 DS 识图结果。</summary>
+    public bool ImageCacheEnabled => Params.GetBool("image_cache_enabled");
+
+    /// <summary>缓存自最近命中起多少天未使用即过期（0=不过期）。</summary>
+    public int ImageCacheTtlDays => Params.GetInt("image_cache_ttl_days");
+
+    /// <summary>缓存条数上限，超出按最久未命中淘汰。</summary>
+    public int ImageCacheMaxEntries => Params.GetInt("image_cache_max_entries");
+
+    /// <summary>缓存预览图片总大小上限（MB）。</summary>
+    public int ImageCacheMaxMb => Params.GetInt("image_cache_max_mb");
+
+    /// <summary>缓存时是否保存预览图片文件。</summary>
+    public bool ImageCacheStoreImage => Params.GetBool("image_cache_store_image");
 
     // ---- 运维 ----
     public TimeOnly ArchiveJobTime => Params.GetTimeOfDay("archive_job_time");

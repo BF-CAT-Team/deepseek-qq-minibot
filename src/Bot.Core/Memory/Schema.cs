@@ -3,7 +3,7 @@ namespace Bot.Core.Memory;
 /// <summary>文档 3.6 的 DDL。除原文列之外只加了两处：<c>chat.kind</c> 与 <c>person.union_open_id</c>（见注释）。</summary>
 public static class Schema
 {
-    public const int CurrentVersion = 7;
+    public const int CurrentVersion = 8;
 
     public const string Ddl = """
         -- 群/会话配置
@@ -314,5 +314,53 @@ public static class Schema
         );
         CREATE INDEX IF NOT EXISTS ix_tool_trace_session ON tool_trace(session_id, id);
         CREATE INDEX IF NOT EXISTS ix_tool_trace_chat_time ON tool_trace(chat_id, created_at);
+
+        -- DeepSeek 识图缓存（配置页「识图」展示与排查用）。
+        -- cache_key = SHA-256(图片内容哈希 + "|" + 参数档位)；预览图片落盘在 data\vision-cache\，这里只存元数据。
+        CREATE TABLE IF NOT EXISTS vision_cache (
+          cache_key              TEXT PRIMARY KEY,
+          sha256                 TEXT NOT NULL,
+          md5                    TEXT NOT NULL,
+          profile                TEXT NOT NULL,
+          engine                 TEXT NOT NULL DEFAULT 'deepseek',
+          model                  TEXT NOT NULL DEFAULT '',
+          detail                 TEXT NOT NULL DEFAULT 'low',
+          max_chars              INTEGER NOT NULL DEFAULT 30,
+          prompt_version         TEXT NOT NULL DEFAULT '',
+          summary                TEXT NOT NULL,
+          char_count             INTEGER NOT NULL DEFAULT 0,
+          content_type           TEXT NOT NULL DEFAULT '',
+          width                  INTEGER,
+          height                 INTEGER,
+          byte_size              INTEGER NOT NULL DEFAULT 0,
+          preview_file           TEXT,
+          created_at             INTEGER NOT NULL,
+          last_hit_at            INTEGER,
+          hit_count              INTEGER NOT NULL DEFAULT 0,
+          last_prompt_tokens     INTEGER,
+          last_completion_tokens INTEGER,
+          last_latency_ms        INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_vision_cache_sha_profile ON vision_cache(sha256, profile);
+        CREATE INDEX IF NOT EXISTS ix_vision_cache_last_hit ON vision_cache(last_hit_at);
+        CREATE INDEX IF NOT EXISTS ix_vision_cache_created ON vision_cache(created_at);
+
+        -- 识图处理记录：每次命中/新调用/失败/超时/屏蔽/上限都记一条，只保留最近若干条。
+        CREATE TABLE IF NOT EXISTS vision_log (
+          id                INTEGER PRIMARY KEY AUTOINCREMENT,
+          chat_id           TEXT NOT NULL DEFAULT '',
+          sha256            TEXT NOT NULL DEFAULT '',
+          cache_key         TEXT NOT NULL DEFAULT '',
+          profile           TEXT NOT NULL DEFAULT '',
+          result            TEXT NOT NULL,
+          called            INTEGER NOT NULL DEFAULT 0,
+          prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+          completion_tokens INTEGER NOT NULL DEFAULT 0,
+          latency_ms        INTEGER,
+          summary_excerpt   TEXT NOT NULL DEFAULT '',
+          error             TEXT,
+          created_at        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_vision_log_time ON vision_log(created_at);
         """;
 }

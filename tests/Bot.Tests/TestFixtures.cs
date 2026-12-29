@@ -8,6 +8,7 @@ using Bot.Core.Memory;
 using Bot.Core.Runtime;
 using Bot.Core.Search;
 using Bot.Core.Text;
+using Bot.Core.Vision;
 using Bot.QQ;
 
 namespace Bot.Tests;
@@ -54,6 +55,45 @@ public sealed class FakeOcrEngine : IOcrEngine
             Handler = (_, _) => Task.FromResult(OcrReadResult.Success(text)),
         };
     }
+}
+
+/// <summary>可编程的假 DeepSeek 识图引擎：验证缓存命中、并发单飞、失败/超时降级与调用次数。</summary>
+public sealed class FakeVisionEngine : IVisionEngine
+{
+    public string Name => "fake-vision";
+
+    public bool IsAvailable { get; set; } = true;
+
+    public string Status => IsAvailable ? "可用 · fake" : "不可用：fake";
+
+    public Func<VisionRequest, CancellationToken, Task<VisionReadResult>> Handler { get; set; } =
+        (_, _) => Task.FromResult(VisionReadResult.Success("一张测试图片"));
+
+    public List<VisionRequest> Calls { get; } = new();
+
+    public int CallCount
+    {
+        get
+        {
+            lock (Calls)
+            {
+                return Calls.Count;
+            }
+        }
+    }
+
+    public Task<VisionReadResult> DescribeAsync(VisionRequest request, CancellationToken cancellationToken)
+    {
+        lock (Calls)
+        {
+            Calls.Add(request);
+        }
+
+        return Handler(request, cancellationToken);
+    }
+
+    public static FakeVisionEngine Returning(string? text) =>
+        new() { Handler = (_, _) => Task.FromResult(VisionReadResult.Success(text)) };
 }
 
 public sealed class FakeClock : IClock
@@ -105,7 +145,8 @@ public sealed class Harness : IAsyncDisposable
     public const string UserOpenId = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
     public Harness(string? parametersJson = null, Action<JsonObject>? tweakParameters = null,
-        Action<AppSettings>? tweakSettings = null, IOcrEngine? ocr = null, WebSearchProvider? webSearch = null)
+        Action<AppSettings>? tweakSettings = null, IOcrEngine? ocr = null, WebSearchProvider? webSearch = null,
+        IVisionEngine? vision = null)
     {
         var dir = Path.Combine(AppContext.BaseDirectory, "testdata", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -132,6 +173,7 @@ public sealed class Harness : IAsyncDisposable
         Retrieval = new RetrievalService(Events, new BigramTokenizer());
         Sessions = new SessionManager(Db, Clock);
         Stickers = new StickerStore(Db, Path.Combine(dir, "stickers"));
+        VisionCache = new VisionCacheStore(Db, Path.Combine(dir, "vision-cache"));
         Wal = new WalStore(Db);
         Logs = new RequestLogStore(Db);
         Estimator = new TokenEstimator();
@@ -159,7 +201,9 @@ public sealed class Harness : IAsyncDisposable
             stickers: Stickers,
             mind: Mind,
             ocr: ocr,
-            webSearch: webSearch);
+            webSearch: webSearch,
+            vision: vision,
+            visionCache: VisionCache);
 
         Adapter.MessageReceived += message => Runtime.EnqueueAsync(message);
     }
@@ -202,6 +246,8 @@ public sealed class Harness : IAsyncDisposable
     public SessionManager Sessions { get; }
 
     public StickerStore Stickers { get; }
+
+    public VisionCacheStore VisionCache { get; }
 
     public WalStore Wal { get; }
 

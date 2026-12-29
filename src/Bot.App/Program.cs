@@ -41,7 +41,17 @@ internal static class Program
             var outputPath = args.Length > ocrIndex + 2
                 ? args[ocrIndex + 2]
                 : Path.Combine(Environment.CurrentDirectory, "ocr-result.txt");
+#if NO_OCR
+            var report = new StringBuilder();
+            report.AppendLine("engine=未包含 OCR");
+            report.AppendLine("status=" + UnavailableOcrEngine.Reason);
+            report.AppendLine("ok=false");
+            report.AppendLine("error=" + UnavailableOcrEngine.Reason);
+            WriteReport(outputPath, report);
+            Environment.ExitCode = 2;
+#else
             Environment.ExitCode = RunOcrProbe(imagePath, outputPath);
+#endif
             return;
         }
 
@@ -110,6 +120,7 @@ internal static class Program
         }
     }
 
+#if !NO_OCR
     /// <summary>运维诊断：用本机 Windows OCR 读一张图，把引擎状态、原始结果与规范化结果写到文件。</summary>
     private static int RunOcrProbe(string imagePath, string outputPath)
     {
@@ -158,6 +169,7 @@ internal static class Program
             return 1;
         }
     }
+#endif
 
     private static void WriteReport(string outputPath, StringBuilder report)
     {

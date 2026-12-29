@@ -8,7 +8,8 @@ public sealed record ProfileStorage(
     string Root,
     string DbFile,
     string LogDirectory,
-    string StickerDirectory);
+    string StickerDirectory,
+    string VisionCacheDirectory);
 
 /// <summary>
 /// 数据目录。优先绿色便携：exe 同级的 <c>data\</c>；不可写（例如装在 Program Files）时回落到
@@ -53,7 +54,8 @@ public static class AppPaths
 
         if (source == "qq")
         {
-            return new ProfileStorage("qq", Root, DbFile, LogDirectory, StickerDirectory);
+            return new ProfileStorage("qq", Root, DbFile, LogDirectory, StickerDirectory,
+                Path.Combine(Root, "vision-cache"));
         }
 
         var profileRoot = Path.Combine(Root, source);
@@ -62,7 +64,8 @@ public static class AppPaths
             profileRoot,
             Path.Combine(profileRoot, "bot.db"),
             Path.Combine(profileRoot, "logs"),
-            Path.Combine(profileRoot, "stickers"));
+            Path.Combine(profileRoot, "stickers"),
+            Path.Combine(profileRoot, "vision-cache"));
     }
 
     public static string OtherDatabase(string source) =>

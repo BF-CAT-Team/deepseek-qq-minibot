@@ -124,6 +124,10 @@ public sealed class PromptFrameworkService
         {
             tail += $"\n<群友B>：<消息>\n{ImageTextProcessor.PromptLabel}\n<图片里的文字，最多 {cfg.ImageOcrMaxChars} 字，超出截断>";
         }
+        else if (cfg.ImageDsEnabled)
+        {
+            tail += $"\n<群友B>：<消息>\n{VisionSummary.PromptLabel}\n<图片内容概括，最多 {cfg.ImageDsMaxChars} 字>";
+        }
 
         var template = SummaryParser.BuildInstruction(
             _config.Raw.Mind.MoodEnabled,

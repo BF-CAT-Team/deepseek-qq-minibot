@@ -1,8 +1,10 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Bot.App/Bot.App.csproj" />
+    <Project Path="src/Bot.App.NoOcr/Bot.App.NoOcr.csproj" />
     <Project Path="src/Bot.Core/Bot.Core.csproj" />
     <Project Path="src/Bot.QQ/Bot.QQ.csproj" />
+    <Project Path="src/Bot.SnowLuma/Bot.SnowLuma.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Bot.Tests/Bot.Tests.csproj" />

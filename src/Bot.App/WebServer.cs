@@ -5,6 +5,7 @@ using Bot.Core.Config;
 using Bot.Core.Domain;
 using Bot.Core.Memory;
 using Bot.Core.Runtime;
+using Bot.Core.Vision;
 using Bot.SnowLuma;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -91,6 +92,16 @@ public sealed class WebServer : IAsyncDisposable
         app.MapPost("/api/stickers/{id:int}/enabled", SetStickerEnabled);
         app.MapDelete("/api/stickers/{id:int}", DeleteSticker);
         app.MapGet("/api/stickers/{id:int}/image", GetStickerImage);
+        app.MapGet("/api/vision/cache", (string? q, string? profile, string? sort, int? page, int? pageSize) =>
+            Results.Json(ListVisionCache(q, profile, sort, page, pageSize), Json));
+        app.MapGet("/api/vision/cache/{key}", GetVisionCacheItem);
+        app.MapGet("/api/vision/cache/{key}/image", GetVisionCacheImage);
+        app.MapDelete("/api/vision/cache/{key}", DeleteVisionCacheItem);
+        app.MapPost("/api/vision/cache/delete", DeleteVisionCacheBatch);
+        app.MapPost("/api/vision/cache/cleanup", CleanupVisionCache);
+        app.MapPost("/api/vision/cache/clear", ClearVisionCache);
+        app.MapGet("/api/vision/log", (int? page, int? pageSize) => Results.Json(ListVisionLog(page, pageSize), Json));
+        app.MapPost("/api/vision/test", TestVision);
 
         _app = app;
         await app.StartAsync().ConfigureAwait(false);
@@ -156,6 +167,16 @@ public sealed class WebServer : IAsyncDisposable
                 available = _host.Ocr.IsAvailable,
                 status = _host.Ocr.Status,
                 enabled = _host.Config.ForChat(string.Empty).ImageOcrEnabled,
+                mode = _host.Config.ForChat(string.Empty).ImageRecognitionMode,
+            },
+            vision = new
+            {
+                name = _host.Vision.Name,
+                available = _host.Vision.IsAvailable,
+                status = _host.Vision.Status,
+                enabled = _host.Config.ForChat(string.Empty).ImageDsEnabled,
+                model = _host.Config.ForChat(string.Empty).ImageDsModel,
+                cacheEntries = _host.VisionCache?.Stats(DateTimeOffset.UtcNow).Entries ?? 0,
             },
             todayTokens = cost.PromptTokens + cost.CompletionTokens,
             todayRequests = cost.Requests,
@@ -1140,6 +1161,268 @@ public sealed class WebServer : IAsyncDisposable
         }).ToArray();
 
         return new { total, page = current, pageSize = size, items };
+    }
+
+    // ------------------------------------------------------------------ 识图缓存
+
+    private static bool IsVisionCacheKey(string? key) =>
+        !string.IsNullOrEmpty(key) && key.Length == 64 && key.All(c => Uri.IsHexDigit(c));
+
+    private static object DescribeVisionRow(VisionCacheRow row)
+    {
+        var hasImage = !string.IsNullOrEmpty(row.PreviewFile);
+        var version = row.LastHitAt ?? row.CreatedAt;
+        return new
+        {
+            cacheKey = row.CacheKey,
+            sha256 = row.Sha256,
+            md5 = row.Md5,
+            profile = row.Profile,
+            engine = row.Engine,
+            model = row.Model,
+            detail = row.Detail,
+            maxChars = row.MaxChars,
+            promptVersion = row.PromptVersion,
+            summary = row.Summary,
+            charCount = row.CharCount,
+            contentType = row.ContentType,
+            width = row.Width,
+            height = row.Height,
+            byteSize = row.ByteSize,
+            hasImage,
+            imageUrl = hasImage ? $"/api/vision/cache/{row.CacheKey}/image?v={version}" : string.Empty,
+            createdAt = row.CreatedAt,
+            lastHitAt = row.LastHitAt,
+            hitCount = row.HitCount,
+            lastPromptTokens = row.LastPromptTokens,
+            lastCompletionTokens = row.LastCompletionTokens,
+            lastLatencyMs = row.LastLatencyMs,
+        };
+    }
+
+    private object ListVisionCache(string? q, string? profile, string? sort, int? page, int? pageSize)
+    {
+        var cache = _host.VisionCache;
+        var cfg = _host.Config.ForChat(string.Empty);
+        var total = cache.CountCache(q, profile);
+        var (current, size, offset) = ResolvePaging(page, pageSize, total);
+        var items = cache.ListCache(q, profile, sort, offset, size).Select(DescribeVisionRow).ToArray();
+        var stats = cache.Stats(DateTimeOffset.UtcNow);
+
+        return new
+        {
+            total,
+            page = current,
+            pageSize = size,
+            items,
+            stats = new
+            {
+                entries = stats.Entries,
+                imageBytes = stats.ImageBytes,
+                totalHits = stats.TotalHits,
+                logRows = stats.LogRows,
+                callsToday = stats.CallsToday,
+                tokensToday = stats.PromptTokensToday + stats.CompletionTokensToday,
+                profiles = stats.Profiles.Select(p => new { profile = p.Profile, count = p.Count }).ToArray(),
+            },
+            status = new
+            {
+                mode = cfg.ImageRecognitionMode,
+                ocr = new
+                {
+                    name = _host.Ocr.Name,
+                    available = _host.Ocr.IsAvailable,
+                    status = _host.Ocr.Status,
+                    enabled = cfg.ImageOcrEnabled,
+                },
+                ds = new
+                {
+                    name = _host.Vision.Name,
+                    available = _host.Vision.IsAvailable,
+                    status = _host.Vision.Status,
+                    enabled = cfg.ImageDsEnabled,
+                    model = cfg.ImageDsModel,
+                    maxChars = cfg.ImageDsMaxChars,
+                    detail = cfg.ImageDsDetail,
+                },
+                cacheEnabled = cfg.ImageCacheEnabled,
+                cacheTtlDays = cfg.ImageCacheTtlDays,
+                cacheMaxEntries = cfg.ImageCacheMaxEntries,
+                cacheMaxMb = cfg.ImageCacheMaxMb,
+                storeImage = cfg.ImageCacheStoreImage,
+                dailyMaxCalls = cfg.ImageDsDailyMaxCalls,
+            },
+        };
+    }
+
+    private IResult GetVisionCacheItem(string key)
+    {
+        var row = IsVisionCacheKey(key) ? _host.VisionCache.GetByKey(key) : null;
+        return row is null
+            ? Results.NotFound(new { error = "缓存不存在（可能已被清理）" })
+            : Results.Json(DescribeVisionRow(row), Json);
+    }
+
+    private IResult GetVisionCacheImage(string key)
+    {
+        var image = IsVisionCacheKey(key) ? _host.VisionCache.ReadPreview(key) : null;
+        if (image is null)
+        {
+            return Results.NotFound(new { error = "预览图片不存在（可能未保存或被清理）" });
+        }
+
+        return Results.File(image.Value.Bytes, image.Value.ContentType);
+    }
+
+    private IResult DeleteVisionCacheItem(string key)
+    {
+        if (!IsVisionCacheKey(key) || !_host.VisionCache.Delete(key))
+        {
+            return Results.NotFound(new { error = "缓存不存在" });
+        }
+
+        return Results.Json(new { ok = true }, Json);
+    }
+
+    private async Task<IResult> DeleteVisionCacheBatch(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            var keys = body?["keys"] is JsonArray array
+                ? array.Select(node => node is JsonValue value && value.TryGetValue<string>(out var key) ? key : null)
+                    .Where(key => !string.IsNullOrWhiteSpace(key))
+                    .Select(key => key!)
+                    .Where(IsVisionCacheKey)
+                    .Take(500)
+                    .ToArray()
+                : Array.Empty<string>();
+            var removed = _host.VisionCache.DeleteByKeys(keys);
+            return Results.Json(new { ok = true, removed }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private IResult CleanupVisionCache()
+    {
+        var cfg = _host.Config.ForChat(string.Empty);
+        var removed = _host.VisionCache.Cleanup(cfg.ImageCacheTtlDays, cfg.ImageCacheMaxEntries, cfg.ImageCacheMaxMb,
+            DateTimeOffset.UtcNow);
+        var stats = _host.VisionCache.Stats(DateTimeOffset.UtcNow);
+        return Results.Json(new { ok = true, removed, entries = stats.Entries, imageBytes = stats.ImageBytes }, Json);
+    }
+
+    private IResult ClearVisionCache()
+    {
+        var removed = _host.VisionCache.ClearAll();
+        return Results.Json(new { ok = true, removed }, Json);
+    }
+
+    private object ListVisionLog(int? page, int? pageSize)
+    {
+        var cache = _host.VisionCache;
+        var total = cache.CountLog();
+        var (current, size, offset) = ResolvePaging(page, pageSize, total);
+        var items = cache.ListLog(offset, size).Select(row => new
+        {
+            id = row.Id,
+            chatId = row.ChatId,
+            sha256 = row.Sha256,
+            cacheKey = row.CacheKey,
+            profile = row.Profile,
+            result = row.Result,
+            called = row.Called,
+            promptTokens = row.PromptTokens,
+            completionTokens = row.CompletionTokens,
+            latencyMs = row.LatencyMs,
+            summaryExcerpt = row.SummaryExcerpt,
+            error = row.Error,
+            createdAt = row.CreatedAt,
+        }).ToArray();
+
+        return new { total, page = current, pageSize = size, items };
+    }
+
+    /// <summary>测试卡片：用当前配置真调一次 DS 识图（不读缓存、不写缓存、不写聊天记录）。</summary>
+    private async Task<IResult> TestVision(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            var bytes = DecodeImage(JsonString(body, "dataUrl"));
+            if (bytes is null || bytes.Length == 0)
+            {
+                return Results.BadRequest(new { error = "请选择一张图片" });
+            }
+
+            if (bytes.Length > ImageFetch.DefaultMaxBytes)
+            {
+                return Results.BadRequest(new { error = "图片超过 10MB" });
+            }
+
+            var cfg = _host.Config.ForChat(string.Empty);
+            if (!_host.Vision.IsAvailable)
+            {
+                return Results.Json(new { ok = false, error = "未配置 API Key（先在「连接」页填写并保存）" }, Json);
+            }
+
+            var fp = ImageFingerprint.Compute(bytes);
+            if (!fp.IsSupported)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "只支持 JPEG / PNG / GIF / WebP 图片（按文件内容判断）",
+                    fingerprint = new { sha256 = fp.Sha256, md5 = fp.Md5, format = fp.Format, byteSize = fp.ByteSize },
+                }, Json);
+            }
+
+            var maxChars = Math.Clamp(cfg.ImageDsMaxChars, 10, 200);
+            var prompt = VisionSummary.BuildPrompt(maxChars, cfg.ImageDsPrompt);
+            var profile = VisionSummary.BuildProfile(cfg.ImageDsModel, cfg.ImageDsDetail, maxChars, prompt);
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(1000, cfg.ImageDsTimeoutMs)));
+            var read = await _host.Vision.DescribeAsync(
+                new VisionRequest(bytes, fp.ContentType, cfg.ImageDsModel, prompt, cfg.ImageDsDetail, VisionSummary.MaxTokensFor(maxChars)),
+                cts.Token).ConfigureAwait(false);
+            var normalized = read.Ok ? VisionSummary.NormalizeAndTruncate(read.Text, maxChars) : VisionNormalization.Empty;
+            var ok = read.Ok && !normalized.IsEmpty;
+            var error = read.Ok ? (normalized.IsEmpty ? "识图结果为空" : null) : (read.Error ?? "识图失败");
+
+            return Results.Json(new
+            {
+                ok,
+                text = normalized.IsEmpty ? null : normalized.Text,
+                rawText = read.Text,
+                truncated = normalized.Truncated,
+                error,
+                cached = _host.VisionCache.Has(fp.Sha256, profile),
+                model = cfg.ImageDsModel,
+                detail = cfg.ImageDsDetail,
+                maxChars,
+                latencyMs = read.LatencyMs,
+                usage = new { prompt = read.PromptTokens, completion = read.CompletionTokens },
+                fingerprint = new
+                {
+                    sha256 = fp.Sha256,
+                    md5 = fp.Md5,
+                    format = fp.Format,
+                    width = fp.Width,
+                    height = fp.Height,
+                    byteSize = fp.ByteSize,
+                },
+            }, Json);
+        }
+        catch (OperationCanceledException)
+        {
+            return Results.Json(new { ok = false, error = "测试超时" }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
     }
 
     private static string JsonString(JsonObject? body, string name)
