@@ -188,7 +188,8 @@ public sealed class ImageOcrTests
         var tail = request.Messages[^1].Content;
         Assert.Contains("总结一下", tail);
         Assert.Contains(new string('长', 20), tail);
-        Assert.Contains(ImageTextProcessor.TruncatedMarker, tail);
+        Assert.DoesNotContain("（已截断）", tail);
+        Assert.Contains(new string('长', 20) + "…", tail);
         Assert.DoesNotContain(new string('长', 21), tail);
     }
 

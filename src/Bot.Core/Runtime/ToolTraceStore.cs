@@ -170,15 +170,27 @@ public sealed class ToolTraceStore
                    COALESCE(t.summary_text, ''), COALESCE(t.injected_block, ''), t.usage_json,
                    t.final_reply, t.created_at
             FROM tool_trace t LEFT JOIN chat c ON c.chat_id = t.chat_id
-            WHERE t.session_id = @s AND t.status <> 'not_called'
+            WHERE t.session_id = @s AND t.status <> 'not_called' AND t.history_hidden = 0
             ORDER BY t.id ASC LIMIT @n
             """,
             Map,
             ("@s", sessionId),
             ("@n", limit));
 
-    /// <summary>网页「最近联网搜索」用：只列真正发起过搜索的轮次，不把普通闲聊的 not_called 混进来。</summary>
-    public IReadOnlyList<ToolTraceRow> RecentSearchCalls(int limit = 20) =>
+    /// <summary>网页「最近联网搜索」的总条数（不含已清除的历史）。</summary>
+    public long CountSearchHistory() =>
+        _db.ScalarLong(
+            """
+            SELECT COUNT(*) FROM tool_trace
+            WHERE history_hidden = 0
+              AND status IN ('success', 'empty', 'failed', 'summary_failed')
+            """);
+
+    /// <summary>
+    /// 网页「最近联网搜索」用：只列真正发起过搜索且未清除的轮次，按新到旧分页；
+    /// 普通闲聊的 not_called 不混进来。
+    /// </summary>
+    public IReadOnlyList<ToolTraceRow> SearchHistoryPage(int offset, int limit) =>
         _db.Query(
             """
             SELECT t.id, t.session_id, t.chat_id, COALESCE(c.display_name, ''), t.seq, t.attempt, t.tool, t.status,
@@ -187,11 +199,30 @@ public sealed class ToolTraceStore
                    COALESCE(t.summary_text, ''), COALESCE(t.injected_block, ''), t.usage_json,
                    t.final_reply, t.created_at
             FROM tool_trace t LEFT JOIN chat c ON c.chat_id = t.chat_id
-            WHERE t.status IN ('success', 'empty', 'failed', 'summary_failed')
-            ORDER BY t.id DESC LIMIT @n
+            WHERE t.history_hidden = 0
+              AND t.status IN ('success', 'empty', 'failed', 'summary_failed')
+            ORDER BY t.id DESC LIMIT @n OFFSET @o
             """,
             Map,
-            ("@n", limit));
+            ("@n", limit),
+            ("@o", offset));
+
+    /// <summary>兼容旧调用：返回最新的未清除搜索记录。</summary>
+    public IReadOnlyList<ToolTraceRow> RecentSearchCalls(int limit = 20) => SearchHistoryPage(0, limit);
+
+    /// <summary>
+    /// 清除网页搜索历史：只给已执行的搜索记录打隐藏标记，不删除底层行，
+    /// 这样 #统计 的历史搜索用量与每会话搜索次数上限不受清理历史影响。
+    /// 返回本次新隐藏的条数。
+    /// </summary>
+    public int ClearSearchHistory() =>
+        _db.Exec(
+            """
+            UPDATE tool_trace
+            SET history_hidden = 1
+            WHERE history_hidden = 0
+              AND status IN ('success', 'empty', 'failed', 'summary_failed')
+            """);
 
     private static ToolTraceRow Map(Microsoft.Data.Sqlite.SqliteDataReader r) => new(
         r.GetInt64(0),

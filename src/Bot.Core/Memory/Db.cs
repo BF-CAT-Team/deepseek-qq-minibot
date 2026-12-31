@@ -140,6 +140,8 @@ public sealed class Db : IDisposable
                      ("summary_text", "TEXT"),
                      ("injected_block", "TEXT"),
                      ("usage_json", "TEXT"),
+                     // 网页「清除搜索历史」只隐藏历史展示，保留用量统计与每会话搜索次数。
+                     ("history_hidden", "INTEGER NOT NULL DEFAULT 0"),
                  })
         {
             if (!HasColumn("tool_trace", column))

@@ -819,9 +819,9 @@ public sealed class RuntimeTests
         Assert.Contains("累计 Token 仅含 0/2 次有分段用量的搜索", report);
         Assert.Contains("DS识图：今日 0 次 · 累计 0 次", report);
         Assert.Contains("已缓存 0 条", report);
-        Assert.Contains("费用估算（含识图与搜索费，按官方当前牌价，仅供参考；deepseek-chat 按 Flash 计）：", report);
-        Assert.Contains("今日 ¥", report);
-        Assert.Contains("累计 ¥", report);
+        Assert.Contains("  费用估算 ¥0.0052（模型高峰 ¥0 / 模型低谷 ¥0.0002 / 搜索费 ¥0.005）", report);
+        Assert.Contains("  费用估算 ¥0.0065（模型高峰 ¥0 / 模型低谷 ¥0.0015 / 搜索费 ¥0.005）", report);
+        Assert.DoesNotContain("费用估算（含识图与搜索费", report);
         Assert.Contains("模型高峰 ¥", report);
         Assert.Contains("模型低谷 ¥", report);
         Assert.Contains("搜索费 ¥", report);
@@ -863,12 +863,15 @@ public sealed class RuntimeTests
         Assert.Empty(h.Model.Requests);
         Assert.Single(h.Adapter.Sent);
         var report = h.Adapter.Sent[0].Content;
+        Assert.Contains("  费用估算 ¥0.0064（模型高峰 ¥0 / 模型低谷 ¥0.0014 / 搜索费 ¥0.005）", report);
+        Assert.Contains(Environment.NewLine + Environment.NewLine + "联网搜索：今日 1 次", report);
         Assert.Contains("联网搜索：今日 1 次 · 累计 1 次", report);
-        Assert.Contains("额外消耗：今日 2,100 Token / ¥0.0064 · 累计 2,100 Token / ¥0.0064（含搜索费）", report);
+        Assert.Contains("额外消耗：今日 2,100 Token / 模型费 ¥0.0014 · 累计 2,100 Token / 模型费 ¥0.0014", report);
+        Assert.Contains("搜索费：今日 ¥0.005 · 累计 ¥0.005", report);
         Assert.Contains("DS识图：今日 1 次 · 累计 1 次", report);
         Assert.Contains("缓存命中：今日 0 次 · 累计 0 次 · 已缓存 1 条", report);
         Assert.Contains("识图消耗：今日 1,100 Token / ¥0.0014 · 累计 1,100 Token / ¥0.0014", report);
-        Assert.Contains("费用估算（含识图与搜索费", report);
+        Assert.DoesNotContain("费用估算（含识图与搜索费", report);
         Assert.DoesNotContain("累计 Token 仅含", report);
     }
 

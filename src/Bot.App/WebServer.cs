@@ -76,8 +76,9 @@ public sealed class WebServer : IAsyncDisposable
         app.MapGet("/api/events", (string? q, int? page, int? pageSize) => Results.Json(ListEvents(q, page, pageSize), Json));
         app.MapPost("/api/events/kind", SetEventKind);
         app.MapGet("/api/session", GetSession);
-        app.MapGet("/api/tool-calls", (int? limit) =>
-            Results.Json(new ToolTraceStore(_host.Db).RecentSearchCalls(Math.Clamp(limit ?? 20, 1, 100)), Json));
+        app.MapGet("/api/tool-calls", (int? page, int? pageSize) =>
+            Results.Json(ListToolCalls(page, pageSize), Json));
+        app.MapPost("/api/tool-calls/clear", ClearToolCalls);
         app.MapGet("/api/prompt-framework", () => Results.Json(_host.Framework.Build(), Json));
         app.MapGet("/api/summary-prompt", () => Results.Json(_host.Framework.BuildSummaryPrompt(), Json));
         app.MapPost("/api/simulate", Simulate);
@@ -792,6 +793,23 @@ public sealed class WebServer : IAsyncDisposable
         return new { total, page = current, pageSize = size, items };
     }
 
+    /// <summary>网页「工具 → 联网搜索 → 最近联网搜索」：按新到旧分页，默认每页 10 条。</summary>
+    private object ListToolCalls(int? page, int? pageSize)
+    {
+        var store = new ToolTraceStore(_host.Db);
+        var total = (int)store.CountSearchHistory();
+        var (current, size, offset) = ResolvePaging(page, pageSize ?? 10, total);
+        var items = store.SearchHistoryPage(offset, size);
+        return new { total, page = current, pageSize = size, items };
+    }
+
+    /// <summary>清除网页搜索历史；只隐藏展示，不删除用量统计与会话搜索次数所依赖的底层记录。</summary>
+    private IResult ClearToolCalls()
+    {
+        var removed = new ToolTraceStore(_host.Db).ClearSearchHistory();
+        return Results.Json(new { ok = true, removed }, Json);
+    }
+
     private async Task<IResult> SetEventKind(HttpRequest request)
     {
         try
@@ -1185,6 +1203,8 @@ public sealed class WebServer : IAsyncDisposable
             promptVersion = row.PromptVersion,
             summary = row.Summary,
             charCount = row.CharCount,
+            // 缓存是完整摘要；该字段只表示“注入对话时是否会被截断”（内部标记，不写进摘要正文）。
+            willTruncate = VisionSummary.TruncateForPrompt(row.Summary, row.MaxChars).Truncated,
             contentType = row.ContentType,
             width = row.Width,
             height = row.Height,
@@ -1387,16 +1407,20 @@ public sealed class WebServer : IAsyncDisposable
             var read = await _host.Vision.DescribeAsync(
                 new VisionRequest(bytes, fp.ContentType, cfg.ImageDsModel, prompt, cfg.ImageDsDetail, VisionSummary.MaxTokensFor(maxChars)),
                 cts.Token).ConfigureAwait(false);
-            var normalized = read.Ok ? VisionSummary.NormalizeAndTruncate(read.Text, maxChars) : VisionNormalization.Empty;
-            var ok = read.Ok && !normalized.IsEmpty;
-            var error = read.Ok ? (normalized.IsEmpty ? "识图结果为空" : null) : (read.Error ?? "识图失败");
+            // 缓存保存完整摘要（轻量清理、不截断）；注入对话时才按 maxChars 截断，截断标记只作为状态字段。
+            var fullSummary = read.Ok ? VisionSummary.Normalize(read.Text) : string.Empty;
+            var injected = VisionSummary.TruncateForPrompt(fullSummary, maxChars);
+            var ok = read.Ok && fullSummary.Length > 0;
+            var error = read.Ok ? (fullSummary.Length == 0 ? "识图结果为空" : null) : (read.Error ?? "识图失败");
 
             return Results.Json(new
             {
                 ok,
-                text = normalized.IsEmpty ? null : normalized.Text,
+                text = fullSummary.Length == 0 ? null : fullSummary,
+                charCount = fullSummary.Length,
+                promptText = injected.IsEmpty ? null : injected.Text,
                 rawText = read.Text,
-                truncated = normalized.Truncated,
+                truncated = injected.Truncated,
                 error,
                 cached = _host.VisionCache.Has(fp.Sha256, profile),
                 model = cfg.ImageDsModel,

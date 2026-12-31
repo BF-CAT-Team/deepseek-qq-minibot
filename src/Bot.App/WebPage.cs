@@ -122,11 +122,13 @@ public static class WebPage
 </div>
 <nav>
   <button data-tab="connect" class="active">连接</button>
+  <button data-tab="preview">提示词预览</button>
   <button data-tab="tuning">调参</button>
   <button data-tab="memory">记忆</button>
   <button data-tab="sim">本地试聊</button>
   <button data-tab="sticker">表情包</button>
   <button data-tab="vision">识图</button>
+  <button data-tab="tools">工具</button>
 </nav>
 <main>
   <section id="tab-connect" class="active">
@@ -201,7 +203,7 @@ public static class WebPage
     <div class="hint" id="saveHint"></div>
   </section>
 
-  <section id="tab-tuning">
+  <section id="tab-preview">
     <div class="card">
       <h2>总结提示词（当前实际内容，只读）</h2>
       <div class="hint" style="margin-top:0">
@@ -214,6 +216,14 @@ public static class WebPage
       </div>
       <div id="summaryPromptView" class="conv-body" style="max-height:360px;margin-top:8px">读取中…</div>
     </div>
+    <div class="card">
+      <h2>提示词框架（结构示例，不读取真实会话）</h2>
+      <div class="hint" style="margin-top:0">这里只展示 prompt 的结构、当前规则/立场/人设/字数上限，以及已启用模块的状态占位；&lt;名字&gt;、&lt;时间&gt; 等是占位符。真实记忆和对话请看「本地试聊 → 当前会话」。</div>
+      <div id="previewBody" style="margin-top:10px"><div class="hint">读取中…</div></div>
+    </div>
+  </section>
+
+  <section id="tab-tuning">
     <div class="card">
       <h2>规则（可单独修改）</h2>
       <div class="hint" style="margin-top:0">
@@ -287,26 +297,8 @@ public static class WebPage
       </div>
     </div>
     <div class="card">
-      <h2>工具（工具节）</h2>
-      <div class="hint" style="margin-top:0">
-        工具节只列出已启用的工具；全部关闭时整节不会出现在提示词中。模型需要时输出工具指令，由程序执行并把结果回传给模型；
-        工具指令和工具结果不会直接发给用户。联网搜索复用当前模型的 DeepSeek API Key，需要官方 Base URL 支持 Search API。
-        工具节属于冻结前缀，切换后当前会话会在下次空闲时重建。
-      </div>
-      <div id="toolSwitches" style="margin-top:10px"><div class="hint">读取中…</div></div>
-      <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
-        <button class="primary" onclick="saveTools()">保存工具开关</button>
-        <span class="hint" id="toolHint" style="margin:0"></span>
-      </div>
-    </div>
-    <div class="card">
-      <h2>提示词框架（结构示例，不读取真实会话）</h2>
-      <div class="hint" style="margin-top:0">这里只展示 prompt 的结构、当前规则/立场/人设/字数上限，以及已启用模块的状态占位；&lt;名字&gt;、&lt;时间&gt; 等是占位符。真实记忆和对话请看「本地试聊 → 当前会话」。</div>
-      <div id="previewBody" style="margin-top:10px"><div class="hint">读取中…</div></div>
-    </div>
-    <div class="card">
       <h2>参数（改动「破坏缓存」项后会在下次空闲时自动重建会话）</h2>
-      <div class="hint" style="margin-top:0">图片识别参数已移到「识图」页的「识图设置」，表情包参数在「表情包」页的全局设置里修改。</div>
+      <div class="hint" style="margin-top:0">图片识别参数已移到「识图」页的「识图设置」，表情包参数在「表情包」页的全局设置里修改，工具参数在「工具」页管理。</div>
       <div id="params"></div>
     </div>
     <button class="primary" onclick="saveParams()">保存参数</button>
@@ -353,19 +345,6 @@ public static class WebPage
       <h2>当前会话</h2>
       <div class="hint" style="margin:-4px 0 10px">点任意一行可以查看这个会话真正发给 API 的 messages（前缀区 + 历史 + 动态尾部）；会话结束/空闲后仍可查看上一次。</div>
       <table><thead><tr><th>会话</th><th>状态</th><th>接收</th><th>轮次</th><th>待回</th><th>最近活动</th><th>前缀哈希</th><th></th></tr></thead><tbody id="sessions"></tbody></table>
-    </div>
-    <div class="card">
-      <h2>最近联网搜索</h2>
-      <div class="hint" style="margin-top:0">
-        每次模型触发联网搜索后，这里按列表显示查询词、结果条数、Token 消耗、耗时和状态。
-        点「查看」可以看到完整过程：模型工具指令 → Search API 原始结果 → 独立总结子对话 → 写入主对话尾部的【联网搜索】摘要 → 最终回复。
-        未调用搜索的轮次可在会话详情的「工具调用记录」里看到；旧版本的历史记录没有子对话与 Token 明细。
-      </div>
-      <div style="display:flex;gap:8px;align-items:center;margin:8px 0">
-        <button class="ghost" onclick="loadRecentToolCalls()">刷新</button>
-        <span class="hint" id="toolCallsMeta" style="margin:0"></span>
-      </div>
-      <div id="recentToolCalls"><div class="hint">读取中…</div></div>
     </div>
   </section>
 
@@ -528,6 +507,14 @@ public static class WebPage
       <div class="hint">命中缓存不调用 API、不计 token。结果：命中缓存 / 调用成功 / 失败 / 超时 / 空结果 / 屏蔽词 / 每日上限 / 不支持格式 / 共用调用。</div>
     </div>
   </section>
+  <section id="tab-tools">
+    <div class="hint" style="margin:4px 0 12px">
+      工具节只列出已启用的工具；全部关闭时整节不会出现在提示词中。模型需要时输出工具指令，由程序执行并把结果回传给模型；
+      工具指令和工具结果不会直接发给用户。联网搜索复用当前模型的 DeepSeek API Key，需要官方 Base URL 支持 Search API。
+      工具节属于冻结前缀，切换后当前会话会在下次空闲时重建。
+    </div>
+    <div id="toolCards"><div class="card"><div class="hint">读取中…</div></div></div>
+  </section>
 </main>
 <div class="modal" id="sessionModal" onclick="if(event.target===this)closeSession()">
   <div class="modal-box">
@@ -574,11 +561,13 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   b.classList.add('active');
   document.getElementById('tab-'+b.dataset.tab).classList.add('active');
   if(b.dataset.tab==='memory'){loadMergeState();loadPersons();loadEvents();}
-  if(b.dataset.tab==='tuning'){loadParams();loadPromptFramework();loadSummaryPrompt();loadRules();loadStance();loadMind();}
+  if(b.dataset.tab==='preview'){loadPromptFramework();loadSummaryPrompt();}
+  if(b.dataset.tab==='tuning'){loadParams();loadRules();loadStance();loadMind();}
   if(b.dataset.tab==='connect')loadStatus();
-  if(b.dataset.tab==='sim'){loadStatus();loadRecentToolCalls();}
+  if(b.dataset.tab==='sim'){loadStatus();}
   if(b.dataset.tab==='sticker'){loadStickers();loadStickerSettings();loadStickerLog();}
   if(b.dataset.tab==='vision'){refreshVision();}
+  if(b.dataset.tab==='tools'){loadToolsTab();}
 });
 
 const STATE_TEXT = {Idle:'空闲', Active:'激活', Summarizing:'总结中', Closed:'已结束'};
@@ -869,24 +858,71 @@ function toolLabel(name){
   };
   return labels[name]||name;
 }
-function renderToolSwitches(list){
-  const box=document.getElementById('toolSwitches');
+function toolFieldHtml(p){
+  let html=`<div style="min-width:240px"><label>${esc(toolLabel(p.name))}</label>`;
+  if(p.type==='int') html+=`<input type="number" step="1" min="${p.min??''}" max="${p.max??''}" data-tool-param="${esc(p.name)}" data-tool-type="int" value="${esc(p.value)}">`;
+  else if(p.type==='double') html+=`<input type="number" step="any" min="${p.min??''}" max="${p.max??''}" data-tool-param="${esc(p.name)}" data-tool-type="double" value="${esc(p.value)}">`;
+  else if(p.type==='list') html+=`<input data-tool-param="${esc(p.name)}" data-tool-type="list" value="${esc((p.value||[]).join(','))}">`;
+  else html+=`<input data-tool-param="${esc(p.name)}" data-tool-type="string" value="${esc(p.value??'')}">`;
+  html+=`<div class="hint">${esc(p.description)}${p.min!=null?`（${p.min}–${p.max}）`:''}</div></div>`;
+  return html;
+}
+function renderToolHistorySection(){
+  return `<div id="toolHistory" style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px">
+    <h3 style="font-size:13px;color:var(--accent);margin:0 0 6px">最近联网搜索</h3>
+    <div class="hint" style="margin-top:0">
+      每次模型触发联网搜索后，这里按列表显示查询词、结果条数、Token 消耗、耗时和状态，按时间从新到旧排列，每页 10 条。
+      点「查看」可以看到完整过程：模型工具指令 → Search API 原始结果 → 独立总结子对话 → 写入主对话尾部的【联网搜索】摘要 → 最终回复。
+      未调用搜索的轮次可在会话详情的「工具调用记录」里看到；旧版本的历史记录没有子对话与 Token 明细。
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap">
+      <button class="ghost" onclick="loadRecentToolCalls()">刷新</button>
+      <button class="ghost" style="color:var(--err);border-color:rgba(239,95,95,.45)" onclick="clearToolHistory()">清除搜索历史</button>
+      <span class="hint" id="toolCallsMeta" style="margin:0"></span>
+    </div>
+    <div id="recentToolCalls"><div class="hint">读取中…</div></div>
+    <div id="toolCallsPager"></div>
+  </div>`;
+}
+function renderToolCards(list){
+  const box=document.getElementById('toolCards');
   if(!box) return;
   const tools=list.filter(p=>p.category==='工具');
-  if(!tools.length){box.innerHTML='<div class="hint">暂无可用工具</div>';return;}
-  const bools=[], nums=[];
-  tools.forEach(t=>{
-    if(t.type==='bool'){
-      bools.push(`<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" data-tool-param="${esc(t.name)}" data-tool-type="bool" ${t.value?'checked':''}> ${esc(toolLabel(t.name))}</label><div class="hint" style="margin:4px 0 10px">${esc(t.description)}${t.breaksCache?'（切换会让当前会话在空闲后重建）':''}</div>`);
-    } else if(t.type==='int'){
-      nums.push(`<div style="min-width:220px"><label>${esc(toolLabel(t.name))}</label><input type="number" step="1" min="${t.min??''}" max="${t.max??''}" data-tool-param="${esc(t.name)}" data-tool-type="int" value="${esc(t.value)}"><div class="hint">${esc(t.description)}${t.min!=null?`（${t.min}–${t.max}）`:''}</div></div>`);
-    } else if(t.type==='list'){
-      nums.push(`<div style="min-width:260px"><label>${esc(toolLabel(t.name))}</label><input data-tool-param="${esc(t.name)}" data-tool-type="list" value="${esc((t.value||[]).join(','))}"><div class="hint">${esc(t.description)}</div></div>`);
-    } else {
-      nums.push(`<div style="min-width:220px"><label>${esc(toolLabel(t.name))}</label><input data-tool-param="${esc(t.name)}" data-tool-type="string" value="${esc(t.value)}"><div class="hint">${esc(t.description)}</div></div>`);
-    }
+  const bools=tools.filter(p=>p.type==='bool');
+  if(!bools.length){box.innerHTML='<div class="card"><div class="hint">暂无可用工具</div></div>';return;}
+  const used=new Set();
+  let html='';
+  bools.forEach(t=>{
+    const prefix=t.name.replace(/_enabled$/,'');
+    const related=tools.filter(p=>p.type!=='bool'&&(p.name===prefix||p.name.startsWith(prefix+'_')));
+    related.forEach(p=>used.add(p.name));
+    const label=toolLabel(t.name);
+    html+=`<div class="card tool-card" data-tool-prefix="${esc(prefix)}">
+      <h2>${esc(label)}</h2>
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin:0">
+        <input type="checkbox" data-tool-param="${esc(t.name)}" data-tool-type="bool" ${t.value?'checked':''}> ${esc(label)}
+      </label>
+      <div class="hint" style="margin:4px 0 10px">${esc(t.description)}${t.breaksCache?'（切换会让当前会话在空闲后重建）':''}</div>
+      ${related.length?`<div class="row" style="margin-top:8px">${related.map(toolFieldHtml).join('')}</div>`:''}
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+        <button class="primary" onclick="saveToolCard(this)">保存${esc(label)}设置</button>
+        <span class="hint" data-tool-hint style="margin:0"></span>
+      </div>
+      ${prefix==='web_search'?renderToolHistorySection():''}
+    </div>`;
   });
-  box.innerHTML=bools.join('')+(nums.length?`<div class="row" style="margin-top:4px">${nums.join('')}</div>`:'');
+  const leftovers=tools.filter(p=>p.type!=='bool'&&!used.has(p.name));
+  if(leftovers.length){
+    html+=`<div class="card tool-card" data-tool-prefix="__other__">
+      <h2>其他工具设置</h2>
+      <div class="row" style="margin-top:8px">${leftovers.map(toolFieldHtml).join('')}</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+        <button class="primary" onclick="saveToolCard(this)">保存其他工具设置</button>
+        <span class="hint" data-tool-hint style="margin:0"></span>
+      </div>
+    </div>`;
+  }
+  box.innerHTML=html;
 }
 function paramFieldHtml(p){
   let html=`<div style="min-width:240px"><label>${esc(p.name)}${p.breaksCache?' <span class="tag">破坏缓存</span>':''}</label>`;
@@ -953,7 +989,7 @@ async function saveVisionParams(){
 
 async function loadParams(){
   params = await api('/api/params');
-  renderToolSwitches(params);
+  renderToolCards(params);
   renderVisionParamForm();
   const box=document.getElementById('params'); box.innerHTML='';
   const groups={};
@@ -977,25 +1013,49 @@ async function saveParams(){
   }catch(e){toast('保存失败：'+e.message);}
 }
 
-async function saveTools(){
+function setToolCardHint(prefix,text,isErr){
+  const card=Array.from(document.querySelectorAll('#toolCards .tool-card')).find(c=>c.dataset.toolPrefix===prefix);
+  const hint=card?card.querySelector('[data-tool-hint]'):null;
+  if(hint){hint.textContent=text;hint.style.color=isErr?'var(--err)':'';}
+}
+
+async function saveToolCard(btn){
+  const card=btn.closest('.tool-card');
+  if(!card) return;
+  const prefix=card.dataset.toolPrefix;
   const values={};
-  document.querySelectorAll('#toolSwitches [data-tool-param]').forEach(el=>{
+  card.querySelectorAll('[data-tool-param]').forEach(el=>{
     const type=el.dataset.toolType;
     values[el.dataset.toolParam]=type==='bool'?el.checked
-      :(type==='int'?Number(el.value)
+      :(type==='int'||type==='double'?Number(el.value)
         :(type==='list'?el.value.split(/[,，;；]/).map(s=>s.trim()).filter(Boolean):el.value));
   });
+  const hints=card.querySelectorAll('[data-tool-hint]');
+  hints.forEach(h=>h.textContent='保存中…');
+  btn.disabled=true;
   try{
     const r=await api('/api/params',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});
-    toast('工具开关已保存' + ((r.warnings&&r.warnings.length)?('，'+r.warnings.length+' 条告警'):''));
+    const warn=(r.warnings&&r.warnings.length)?`（${r.warnings.length} 条配置告警）`:'';
+    toast('工具设置已保存'+((r.warnings&&r.warnings.length)?('，'+r.warnings.length+' 条告警'):''));
     await loadParams();
+    await loadRecentToolCalls();
     await loadPromptFramework();
-    const hint=document.getElementById('toolHint');
-    const anyEnabled=params.filter(p=>p.category==='工具'&&p.type==='bool').some(p=>values[p.name]===true);
-    if(hint) hint.textContent = anyEnabled
-      ? '工具节已启用；当前会话会在空闲后重建。'
-      : '所有工具均已关闭，提示词中不会显示工具节。';
-  }catch(e){toast('保存失败：'+e.message);}
+    setToolCardHint(prefix,'已保存'+warn,false);
+  }catch(e){
+    btn.disabled=false;
+    hints.forEach(h=>{h.textContent='保存失败：'+e.message;h.style.color='var(--err)';});
+    toast('保存失败：'+e.message);
+  }
+}
+
+async function loadToolsTab(){
+  try{
+    await loadParams();
+    await loadRecentToolCalls();
+  }catch(e){
+    const box=document.getElementById('toolCards');
+    if(box) box.innerHTML='<div class="card"><div class="hint" style="color:var(--err)">读取工具设置失败：'+esc(e.message)+'</div></div>';
+  }
 }
 
 // ---------------------------------------------------------------- 总结提示词（只读，实际内容）
@@ -1396,6 +1456,7 @@ async function rollback(){
 // ---------------------------------------------------------------- 会话详情（API 侧 messages）
 let openSessionId = null;
 const toolRowCache = new Map();
+const toolHistory = {page:1, size:10, total:0};
 
 const ROLE_TEXT = {system:'system · 前缀区', user:'user', assistant:'assistant'};
 const TURN_KIND_TEXT = {history:'历史', dynamic_tail:'动态尾部', ambient:'旁听群聊', summary_prompt:'总结指令'};
@@ -1741,20 +1802,73 @@ function renderRecentToolCalls(rows){
     }).join('')+'</tbody></table>';
 }
 
+function renderToolCallsPager(){
+  const host=document.getElementById('toolCallsPager');
+  if(!host) return;
+  const st=toolHistory;
+  if(!st.total){host.innerHTML='';return;}
+  const pages=Math.max(1,Math.ceil(st.total/st.size));
+  const nums=[];
+  const add=p=>{if(p>=1&&p<=pages&&!nums.includes(p))nums.push(p);};
+  add(1);
+  for(let p=Math.max(2,st.page-2);p<=Math.min(pages-1,st.page+2);p++)add(p);
+  add(pages);
+  nums.sort((a,b)=>a-b);
+  let html=`<div class="pager">
+    <span>共 ${st.total} 条</span>
+    <span>每页 ${st.size} 条</span>
+    <span class="grow"></span>
+    <button ${st.page<=1?'disabled':''} onclick="gotoToolHistoryPage(${st.page-1})">‹ 上一页</button>`;
+  let previous=0;
+  nums.forEach(p=>{
+    if(previous && p-previous>1) html+='<span>…</span>';
+    html+=`<button class="${p===st.page?'current':''}" onclick="gotoToolHistoryPage(${p})">${p}</button>`;
+    previous=p;
+  });
+  html+=`<button ${st.page>=pages?'disabled':''} onclick="gotoToolHistoryPage(${st.page+1})">下一页 ›</button></div>`;
+  host.innerHTML=html;
+}
+
+function gotoToolHistoryPage(page){
+  const pages=Math.max(1,Math.ceil(toolHistory.total/toolHistory.size));
+  toolHistory.page=Math.min(Math.max(1,page),pages);
+  loadRecentToolCalls();
+}
+
 async function loadRecentToolCalls(){
   const box=document.getElementById('recentToolCalls');
   const meta=document.getElementById('toolCallsMeta');
   if(!box) return;
+  const st=toolHistory;
   try{
-    const rows=await api('/api/tool-calls?limit=20');
-    rows.forEach(r=>toolRowCache.set(r.id,r));
-    if(meta) meta.textContent=rows.length?`最近 ${rows.length} 次联网搜索（从新到旧）`:'还没有联网搜索记录';
+    const r=await api(`/api/tool-calls?page=${st.page}&pageSize=${st.size}`)||{};
+    st.total=Number(r.total)||0;
+    st.page=Number(r.page)||1;
+    const rows=Array.isArray(r.items)?r.items:[];
+    rows.forEach(row=>toolRowCache.set(row.id,row));
+    const pages=Math.max(1,Math.ceil(st.total/st.size));
+    if(meta) meta.textContent=st.total?`共 ${st.total} 条 · 第 ${st.page}/${pages} 页（从新到旧）`:'还没有联网搜索记录';
     box.innerHTML=rows.length
       ? renderRecentToolCalls(rows)
       : '<div class="hint">还没有联网搜索记录。模型调用联网搜索后，这里会显示查询词、结果条数、Token 消耗和耗时。</div>';
+    renderToolCallsPager();
   }catch(e){
+    st.total=0;
     if(meta) meta.textContent='读取失败';
     box.innerHTML='<div class="hint" style="color:var(--err)">读取联网搜索记录失败：'+esc(e.message)+'</div>';
+    renderToolCallsPager();
+  }
+}
+
+async function clearToolHistory(){
+  if(!confirm('确定清除全部联网搜索历史吗？\n清除后最近搜索列表和会话详情里的搜索记录不再显示。\n#统计 的历史搜索用量和每会话搜索次数上限不受影响。')) return;
+  try{
+    const r=await api('/api/tool-calls/clear',{method:'POST'})||{};
+    toolHistory.page=1;
+    toast(`已清除 ${fmtNum(r.removed??0)} 条搜索历史`);
+    await loadRecentToolCalls();
+  }catch(e){
+    toast('清除失败：'+e.message);
   }
 }
 
@@ -2057,7 +2171,7 @@ function renderVisionStatus(status,stats){
   document.getElementById('visionEngineHint').textContent =
     `本地 OCR：${ocr.name||'—'} · ${ocr.status||'—'}${ocr.enabled?'（当前模式）':''} ｜ DeepSeek 识图：${ds.status||'—'}${ds.enabled?'（当前模式）':''} · 模型 ${ds.model||'—'}`;
   document.getElementById('visionSettingsHint').textContent =
-    `每图摘要 ≤ ${ds.maxChars??'—'} 字 · detail=${ds.detail||'—'} · 缓存${status.cacheEnabled?'开启':'关闭'}：${status.cacheTtlDays>0?status.cacheTtlDays+' 天未用过期':'永不过期'} · 上限 ${status.cacheMaxEntries} 条 / ${status.cacheMaxMb} MB · 每日调用上限 ${status.dailyMaxCalls>0?status.dailyMaxCalls+' 次':'不限'}`;
+    `每图注入 ≤ ${ds.maxChars??'—'} 字（缓存保留完整摘要） · detail=${ds.detail||'—'} · 缓存${status.cacheEnabled?'开启':'关闭'}：${status.cacheTtlDays>0?status.cacheTtlDays+' 天未用过期':'永不过期'} · 上限 ${status.cacheMaxEntries} 条 / ${status.cacheMaxMb} MB · 每日调用上限 ${status.dailyMaxCalls>0?status.dailyMaxCalls+' 次':'不限'}`;
   const items=[
     ['缓存条数',stats.entries??0],
     ['预览占用',fmtBytes(stats.imageBytes)],
@@ -2100,7 +2214,7 @@ async function loadVisionCache(){
       tb.innerHTML+=`<tr>
         <td><input type="checkbox" class="vision-pick" value="${esc(row.cacheKey)}"></td>
         <td>${row.hasImage?`<img class="sticker-thumb" src="${esc(row.imageUrl)}" alt="" onclick="openVisionDetail('${esc(row.cacheKey)}')" style="cursor:pointer">`:'<span class="hint">无图</span>'}</td>
-        <td style="max-width:320px">${esc(row.summary)}</td>
+        <td style="max-width:320px">${esc(row.summary)}${row.willTruncate?`<div class="hint" style="margin:0">注入时按 ${row.maxChars} 字截断（缓存完整）</div>`:''}</td>
         <td><code title="SHA-256">${esc((row.sha256||'').slice(0,12))}…</code><div class="hint" style="margin:0">${esc(dims)}${fmtBytes(row.byteSize)}</div></td>
         <td><code title="${esc(row.profile)}">${esc(row.detail)} · ${row.maxChars}字</code><div class="hint" style="margin:0">MD5 ${esc((row.md5||'').slice(0,8))}…</div></td>
         <td>${row.hitCount||0} 次</td>
@@ -2170,7 +2284,7 @@ async function openVisionDetail(key){
     const dims=(row.width&&row.height)?`${row.width}×${row.height}`:'—';
     body.innerHTML=`
       ${row.hasImage?`<img class="vision-detail-img" src="${esc(row.imageUrl)}" alt="缓存图片">`:'<div class="hint">这张缓存没有保存预览图片（保存图片开关关闭或文件已被清理）。</div>'}
-      <label>摘要（${row.charCount} 字）</label>
+      <label>完整摘要（缓存保存，${row.charCount} 字）${row.willTruncate?` <span class="tag warn">注入对话时按 ${row.maxChars} 字截断（不带截断标记）</span>`:''}</label>
       <div class="vision-summary-box">${esc(row.summary)}</div>
       <div class="vision-meta">
         <div><b>SHA-256：</b><code>${esc(row.sha256)}</code></div>
@@ -2251,7 +2365,8 @@ async function testVision(){
     } else {
       const fp=r.fingerprint||{};
       box.innerHTML=`<div class="vision-meta">
-        <div><b>摘要：</b>${esc(r.text)}（${r.truncated?'超出已截断':'未截断'}，上限 ${r.maxChars} 字）</div>
+        <div><b>完整摘要（缓存保存）：</b>${esc(r.text)}（${r.charCount??0} 字）</div>
+        <div><b>注入对话（最多 ${r.maxChars} 字）：</b>${esc(r.promptText||'—')}${r.truncated?' <span class="tag warn">已按上限截断，摘要正文不带截断标记</span>':''}</div>
         <div><b>SHA-256：</b><code>${esc(fp.sha256)}</code></div>
         <div><b>MD5：</b><code>${esc(fp.md5)}</code></div>
         <div><b>格式 / 尺寸 / 大小：</b>${esc(fp.format)} · ${fp.width&&fp.height?fp.width+'×'+fp.height:'—'} · ${fmtBytes(fp.byteSize)}</div>

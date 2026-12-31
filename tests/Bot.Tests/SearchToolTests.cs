@@ -131,7 +131,11 @@ public sealed class SearchToolTests
         Assert.Equal(ParamType.StringList, dateWords.Type);
         Assert.False(dateWords.BreaksCache);
         var cfg = new EffectiveConfig(ConfigResolver.Resolve(Presets.Balanced, null, null));
-        Assert.Equal(new[] { "最新", "实时", "今日", "今天" }, cfg.WebSearchDateWords);
+        Assert.Equal(new[]
+        {
+            "今天=0", "今日=0", "最新=0", "实时=0", "昨天=-1", "昨日=-1", "前天=-2", "前日=-2",
+            "大前天=-3", "明天=1", "明日=1", "后天=2", "大后天=3",
+        }, cfg.WebSearchDateWords);
     }
 
     [Fact]
@@ -257,7 +261,7 @@ public sealed class SearchToolTests
 
             return ++mainStep switch
             {
-                1 => "搜索-北京明天天气",
+                1 => "搜索-北京天气",
                 2 => "北京明天晴。",
                 _ => "好的。",
             };
@@ -267,7 +271,7 @@ public sealed class SearchToolTests
 
         Assert.Equal("北京明天晴。", reply);
         Assert.Single(search.Calls);
-        Assert.Equal("北京明天天气", search.Calls[0].Query);
+        Assert.Equal("北京天气", search.Calls[0].Query);
         Assert.Equal(3, search.Calls[0].Count);
         Assert.Equal(3, h.Model.Requests.Count);
 
@@ -281,7 +285,7 @@ public sealed class SearchToolTests
         Assert.Contains("只负责总结搜索结果", summaryRequest.Messages[0].Content);
         Assert.DoesNotContain("【工具集】", summaryRequest.Messages[0].Content);
         Assert.DoesNotContain("【人设】", summaryRequest.Messages[0].Content);
-        Assert.Contains("查询：北京明天天气", summaryRequest.Messages[1].Content);
+        Assert.Contains("查询：北京天气", summaryRequest.Messages[1].Content);
         Assert.Contains("北京明天晴，最高20℃。", summaryRequest.Messages[1].Content);
         Assert.Contains("请总结以上内容，字数最多不能超过 50 字。", summaryRequest.Messages[1].Content);
 
@@ -295,20 +299,20 @@ public sealed class SearchToolTests
         Assert.DoesNotContain("北京天气预报", finalTail.Content);
         Assert.DoesNotContain("请总结以上内容", finalTail.Content);
         Assert.DoesNotContain(mainFinal, m => m.Role != "system"
-                                                   && m.Content.Contains("搜索-北京明天天气"));
+                                                   && m.Content.Contains("搜索-北京天气"));
 
         var trace = new ToolTraceStore(h.Db).RecentSearchCalls().Single();
         Assert.Equal("success", trace.Status);
-        Assert.Equal("北京明天天气", trace.Query);
+        Assert.Equal("北京天气", trace.Query);
         Assert.Equal(1, trace.ResultCount);
         Assert.Contains("北京明天晴，最高20℃。", trace.ResultsJson);
-        Assert.Contains("查询：北京明天天气", trace.ResultBlock);
+        Assert.Contains("查询：北京天气", trace.ResultBlock);
         Assert.Contains("请总结以上内容，字数最多不能超过 50 字。", trace.ResultBlock);
         Assert.Equal("北京明天晴，最高20℃。", trace.SummaryText);
         Assert.Contains("只负责总结搜索结果", trace.SummaryPrompt);
         Assert.Equal("【联网搜索】\n北京明天晴，最高20℃。", trace.InjectedBlock);
         Assert.Contains("北京明天晴，最高20℃。", trace.InjectedBlock);
-        Assert.Equal("搜索-北京明天天气", trace.Command);
+        Assert.Equal("搜索-北京天气", trace.Command);
         Assert.Equal("北京明天晴。", trace.FinalReply);
 
         var usage = JsonNode.Parse(trace.UsageJson!)!;
@@ -333,7 +337,7 @@ public sealed class SearchToolTests
         Assert.Equal("北京明天晴。", view.Turns[1].Content);
         Assert.DoesNotContain("北京天气预报", view.Turns[0].Content);
         var sessionTrace = Assert.Single(view.ToolCalls);
-        Assert.Equal("搜索-北京明天天气", sessionTrace.Command);
+        Assert.Equal("搜索-北京天气", sessionTrace.Command);
         Assert.Equal("北京明天晴。", sessionTrace.FinalReply);
 
         // 下一轮：摘要块随本轮用户消息进入历史；原始结果和工具指令都不进入主历史。
@@ -341,7 +345,7 @@ public sealed class SearchToolTests
         Assert.Equal("好的。", next);
         var nextRequest = h.Model.Requests[^1].Messages.Where(m => m.Role != "system").ToArray();
         Assert.Contains(nextRequest, m => m.Role == "user" && m.Content.Contains("【联网搜索】\n北京明天晴，最高20℃。"));
-        Assert.DoesNotContain(nextRequest, m => m.Role == "assistant" && m.Content == "搜索-北京明天天气");
+        Assert.DoesNotContain(nextRequest, m => m.Role == "assistant" && m.Content == "搜索-北京天气");
         Assert.DoesNotContain(nextRequest, m => m.Content.Contains("北京天气预报"));
     }
 
@@ -414,8 +418,8 @@ public sealed class SearchToolTests
 
             return ++mainStep switch
             {
-                1 => "搜索-北京明天天气",
-                2 => "搜索-上海明天天气",
+                1 => "搜索-北京天气",
+                2 => "搜索-上海天气",
                 _ => "北京晴，上海记得带伞。",
             };
         };
@@ -424,7 +428,7 @@ public sealed class SearchToolTests
 
         Assert.Equal("北京晴，上海记得带伞。", reply);
         Assert.Equal(2, search.Calls.Count);
-        Assert.Equal(new[] { "北京明天天气", "上海明天天气" }, search.Calls.Select(c => c.Query).ToArray());
+        Assert.Equal(new[] { "北京天气", "上海天气" }, search.Calls.Select(c => c.Query).ToArray());
         Assert.Equal(5, h.Model.Requests.Count);
         Assert.Equal(2, h.Model.Requests.Count(IsSummaryRequest));
 
@@ -436,8 +440,8 @@ public sealed class SearchToolTests
         Assert.Equal(2, traces.Length);
         Assert.Equal(1, traces[0].Attempt);
         Assert.Equal(2, traces[1].Attempt);
-        Assert.Equal("北京明天天气", traces[0].Query);
-        Assert.Equal("上海明天天气", traces[1].Query);
+        Assert.Equal("北京天气", traces[0].Query);
+        Assert.Equal("上海天气", traces[1].Query);
         Assert.Equal("", traces[0].FinalReply);
         Assert.Equal("北京晴，上海记得带伞。", traces[1].FinalReply);
         Assert.Contains("【联网搜索】\n北京明天晴。", traces[0].InjectedBlock);
@@ -518,6 +522,107 @@ public sealed class SearchToolTests
             ToolProtocol.ReplaceRecencyWordsWithDate("白银价格", now, allWords));
         Assert.Equal("白银最新价格",
             ToolProtocol.ReplaceRecencyWordsWithDate("白银最新价格", now, Array.Empty<string>()));
+    }
+
+    [Fact]
+    public async Task Search_query_with_yesterday_is_replaced_using_default_date_words()
+    {
+        var search = new FakeWebSearchClient
+        {
+            Handler = (_, _) => OneResult("白银价格", "现货白银约48美元/盎司。"),
+        };
+        await using var h = new Harness(
+            tweakParameters: p => p["web_search_enabled"] = true,
+            webSearch: new WebSearchProvider(factory: _ => search));
+        var mainStep = 0;
+        h.Model.Reply = request =>
+        {
+            if (IsSummaryRequest(request))
+            {
+                return "白银约48美元/盎司。";
+            }
+
+            return ++mainStep switch
+            {
+                1 => "搜索-昨天白银价格",
+                _ => "昨天白银大概48美元/盎司。",
+            };
+        };
+
+        await h.TurnAsync("查一下昨天白银价格");
+
+        var yesterday = h.Clock.UtcNow.ToLocalTime().Date.AddDays(-1)
+            .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        Assert.Equal($"{yesterday}白银价格", search.Calls.Single().Query);
+    }
+
+    [Fact]
+    public void Relative_date_words_use_offset_days_from_local_today()
+    {
+        var now = new DateTimeOffset(2026, 12, 31, 23, 30, 0, TimeSpan.FromHours(8));
+        var local = now.ToLocalTime().Date;
+        string Day(int offset) => local.AddDays(offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var words = new[]
+        {
+            "今天=0", "今日", "昨天=-1", "昨日=-1", "前天=-2", "前日=-2", "大前天=-3",
+            "明天=1", "明日=1", "后天=2", "大后天=3",
+        };
+
+        Assert.Equal($"{Day(-1)}北京天气",
+            ToolProtocol.ReplaceRecencyWordsWithDate("昨天北京天气", now, words));
+        Assert.Equal($"{Day(-2)}北京天气",
+            ToolProtocol.ReplaceRecencyWordsWithDate("前天北京天气", now, words));
+        Assert.Equal($"{Day(-3)}北京天气",
+            ToolProtocol.ReplaceRecencyWordsWithDate("大前天北京天气", now, words));
+        Assert.Equal($"{Day(-1)}和{Day(1)}天气",
+            ToolProtocol.ReplaceRecencyWordsWithDate("昨天和明天天气", now, words));
+        Assert.Equal($"{Day(2)}上海降温",
+            ToolProtocol.ReplaceRecencyWordsWithDate("后天上海降温", now, words));
+        Assert.Equal($"{Day(3)}上海降温",
+            ToolProtocol.ReplaceRecencyWordsWithDate("大后天上海降温", now, words));
+        Assert.Equal($"{Day(0)}白银价格",
+            ToolProtocol.ReplaceRecencyWordsWithDate("今天白银价格", now, words));
+        Assert.Equal($"{Day(-1)}和{Day(1)}新闻",
+            ToolProtocol.ReplaceRecencyWordsWithDate("昨日和明日新闻", now, words));
+        Assert.Equal($"{Day(-2)}新闻",
+            ToolProtocol.ReplaceRecencyWordsWithDate("前日新闻", now, new[] { "前日＝-2" }));
+        Assert.Equal($"{Day(-1)} 白银 价格",
+            ToolProtocol.ReplaceRecencyWordsWithDate("昨天 昨日 白银 价格", now, words));
+    }
+
+    [Fact]
+    public void Relative_date_words_roll_over_month_and_year_boundaries()
+    {
+        var newYear = new DateTimeOffset(2027, 1, 1, 0, 30, 0, TimeSpan.FromHours(8));
+        var local = newYear.ToLocalTime().Date;
+        string Day(int offset) => local.AddDays(offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var words = new[] { "昨天=-1", "前天=-2", "明天=1", "后天=2" };
+
+        Assert.Equal($"跨年 {Day(-1)}",
+            ToolProtocol.ReplaceRecencyWordsWithDate("跨年 昨天", newYear, words));
+        Assert.Equal($"{Day(1)} 开盘",
+            ToolProtocol.ReplaceRecencyWordsWithDate("明天 开盘", newYear, words));
+        Assert.Equal($"{Day(-2)} 天气",
+            ToolProtocol.ReplaceRecencyWordsWithDate("前天 天气", newYear, words));
+    }
+
+    [Fact]
+    public void Invalid_date_word_entries_are_ignored_without_breaking_other_words()
+    {
+        var now = new DateTimeOffset(2026, 12, 31, 12, 0, 0, TimeSpan.FromHours(8));
+        var local = now.ToLocalTime().Date;
+        string Day(int offset) => local.AddDays(offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+        Assert.Equal("昨天北京天气",
+            ToolProtocol.ReplaceRecencyWordsWithDate("昨天北京天气", now, new[] { "昨天=abc" }));
+        Assert.Equal("昨天北京天气",
+            ToolProtocol.ReplaceRecencyWordsWithDate("昨天北京天气", now, new[] { "=1" }));
+        Assert.Equal($"{Day(-1)}北京天气",
+            ToolProtocol.ReplaceRecencyWordsWithDate("昨天北京天气", now, new[] { "昨天=abc", "昨天=-1" }));
+        Assert.False(ToolProtocol.TryParseDateWordEntry("昨天=abc", out _, out _));
+        Assert.True(ToolProtocol.TryParseDateWordEntry("昨天=-1", out var word, out var offset));
+        Assert.Equal("昨天", word);
+        Assert.Equal(-1, offset);
     }
 
     [Fact]
@@ -688,9 +793,9 @@ public sealed class SearchToolTests
 
             return ++mainStep switch
             {
-                1 => "搜索-北京明天天气",
+                1 => "搜索-北京天气",
                 2 => "北京明天晴。",
-                3 => "搜索-上海明天天气",
+                3 => "搜索-上海天气",
                 _ => "不该走到这里。",
             };
         };
@@ -711,7 +816,7 @@ public sealed class SearchToolTests
         Assert.NotNull(view);
         Assert.Equal(2, view!.ToolCalls.Count);
         Assert.Equal("limit_exceeded", view.ToolCalls[^1].Status);
-        Assert.Equal("上海明天天气", view.ToolCalls[^1].Query);
+        Assert.Equal("上海天气", view.ToolCalls[^1].Query);
         Assert.Equal("", view.ToolCalls[^1].FinalReply);
     }
 

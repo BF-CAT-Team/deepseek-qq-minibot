@@ -587,7 +587,8 @@ public sealed class ChatRuntime : IAsyncDisposable
                         LogVision(cache, new VisionLogEntry(message.ChatId, fingerprint.Sha256, row.CacheKey, profile,
                             "hit", false, 0, 0, row.LastLatencyMs, ClipForLog(row.Summary, 80), null, nowUnix));
                         summaries.Add(row.Summary);
-                        truncated |= row.Summary.EndsWith(VisionSummary.TruncatedMarker, StringComparison.Ordinal);
+                        // 缓存保存完整摘要；只有注入对话时才会按当前字数上限截断（内部标记不写进正文）。
+                        truncated |= VisionSummary.TruncateForPrompt(row.Summary, maxChars).Truncated;
                         hits++;
                         continue;
                     }
@@ -634,7 +635,7 @@ public sealed class ChatRuntime : IAsyncDisposable
             _log.LogInformation(
                 "[{Chat}] DeepSeek 识图完成：识别 {Ok}/{Total} 张（缓存命中 {Hits}，实际调用 {Calls}，跳过/失败 {Skipped}），摘要 {Chars} 字{Trunc}",
                 Mask(message.ChatId), summaries.Count, took.Length, hits, calls, skipped, combined.Length,
-                truncated ? "（已截断）" : string.Empty);
+                truncated ? "（注入时按上限截断）" : string.Empty);
             return combined.Length == 0 ? null : combined;
         }
         catch (OperationCanceledException)
@@ -732,27 +733,30 @@ public sealed class ChatRuntime : IAsyncDisposable
             }
             else
             {
-                var normalized = VisionSummary.NormalizeAndTruncate(read.Text, maxChars);
-                if (normalized.IsEmpty)
+                // 缓存保留模型输出的完整内容（只做轻量清理，不截断）；字数上限只在注入对话时生效。
+                var fullSummary = VisionSummary.Normalize(read.Text);
+                var truncatedForPrompt = fullSummary.Length > 0
+                                         && VisionSummary.TruncateForPrompt(fullSummary, maxChars).Truncated;
+                if (fullSummary.Length == 0)
                 {
                     outcome = new VisionCallOutcome(false, null, "empty", "识图结果为空",
                         read.PromptTokens, read.CompletionTokens, read.LatencyMs, false, true, false);
                 }
-                else if (MatchBlockedKeyword(cfg.BlockedKeywords, normalized.Text, out var blocked))
+                else if (MatchBlockedKeyword(cfg.BlockedKeywords, fullSummary, out var blocked))
                 {
                     outcome = new VisionCallOutcome(false, null, "blocked", $"识图摘要命中屏蔽词「{blocked}」",
-                        read.PromptTokens, read.CompletionTokens, read.LatencyMs, normalized.Truncated, true, false);
+                        read.PromptTokens, read.CompletionTokens, read.LatencyMs, truncatedForPrompt, true, false);
                 }
                 else
                 {
-                    outcome = new VisionCallOutcome(true, normalized.Text, "ok", null,
-                        read.PromptTokens, read.CompletionTokens, read.LatencyMs, normalized.Truncated, true, false);
+                    outcome = new VisionCallOutcome(true, fullSummary, "ok", null,
+                        read.PromptTokens, read.CompletionTokens, read.LatencyMs, truncatedForPrompt, true, false);
                     if (cfg.ImageCacheEnabled)
                     {
                         var created = _clock.UtcNow.ToUnixTimeSeconds();
                         cache.Save(
                             new VisionCacheEntry(cacheKey, fingerprint.Sha256, fingerprint.Md5, profile, "deepseek",
-                                model, detail, maxChars, promptVersion, normalized.Text, normalized.Text.Length,
+                                model, detail, maxChars, promptVersion, fullSummary, fullSummary.Length,
                                 fingerprint.ContentType, fingerprint.Width, fingerprint.Height, fingerprint.ByteSize,
                                 read.PromptTokens, read.CompletionTokens, read.LatencyMs, created),
                             cfg.ImageCacheStoreImage ? bytes : null,
@@ -2151,12 +2155,18 @@ public sealed class ChatRuntime : IAsyncDisposable
 
         if (!string.IsNullOrWhiteSpace(ocr))
         {
-            parts.Add(ImageTextProcessor.PromptLabel + "\n" + ocr);
+            parts.Add(ImageTextProcessor.PromptLabel + "\n" + ImageTextProcessor.StripTruncatedLabel(ocr));
         }
 
         if (!string.IsNullOrWhiteSpace(summary))
         {
-            parts.Add((includeVisionDisclaimer ? VisionSummary.PromptLabel : VisionSummary.ShortLabel) + "\n" + summary);
+            // 缓存里是完整摘要；注入对话时按当前上限截断，不带省略号/“（已截断）”字样。
+            var injectedSummary = VisionSummary.TruncateForPrompt(summary, cfg.ImageDsMaxChars);
+            if (!injectedSummary.IsEmpty)
+            {
+                parts.Add((includeVisionDisclaimer ? VisionSummary.PromptLabel : VisionSummary.ShortLabel) + "\n"
+                          + injectedSummary.Text);
+            }
         }
 
         return string.Join("\n", parts);

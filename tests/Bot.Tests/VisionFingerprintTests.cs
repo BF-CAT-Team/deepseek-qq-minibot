@@ -82,30 +82,47 @@ public sealed class VisionFingerprintTests
     }
 
     [Fact]
-    public void Summary_normalization_collapses_whitespace_and_strips_wrapping_quotes()
+    public void Summary_normalization_keeps_full_text_without_length_truncation()
     {
-        var normalized = VisionSummary.NormalizeAndTruncate("  “一只橘猫\n lying  on  键盘 ”  ", 30);
+        var raw = new string('长', 100);
+        Assert.Equal(100, VisionSummary.Normalize(raw).Length);
 
-        Assert.False(normalized.IsEmpty);
-        Assert.False(normalized.Truncated);
-        Assert.Equal("一只橘猫 lying on 键盘", normalized.Text);
+        var cleaned = VisionSummary.Normalize("  “一只橘猫\n lying  on  键盘 ”  ");
+        Assert.Equal("一只橘猫 lying on 键盘", cleaned);
     }
 
     [Fact]
-    public void Summary_truncation_is_rune_safe_and_marks_truncated()
+    public void Prompt_truncation_is_rune_safe_and_adds_no_marker()
     {
-        var raw = new string('长', 100);
+        var full = VisionSummary.Normalize(new string('长', 100));
+        Assert.Equal(100, full.Length); // 缓存/完整摘要不截断
 
-        var normalized = VisionSummary.NormalizeAndTruncate(raw, 20);
-        Assert.True(normalized.Truncated);
-        Assert.StartsWith(new string('长', 20), normalized.Text);
-        Assert.EndsWith(VisionSummary.TruncatedMarker, normalized.Text);
-        Assert.DoesNotContain(new string('长', 21), normalized.Text);
+        var prompt = VisionSummary.TruncateForPrompt(full, 20);
+        Assert.True(prompt.Truncated); // 仅内部状态标记
+        Assert.Equal(new string('长', 20), prompt.Text);
+        Assert.DoesNotContain("…", prompt.Text);
+        Assert.DoesNotContain("已截断", prompt.Text);
+        Assert.DoesNotContain(new string('长', 21), prompt.Text);
 
-        var emoji = VisionSummary.NormalizeAndTruncate("字😀字😀", 2);
+        var emoji = VisionSummary.TruncateForPrompt("字😀字😀", 2);
         Assert.True(emoji.Truncated);
-        Assert.StartsWith("字😀", emoji.Text);
+        Assert.Equal("字😀", emoji.Text);
         Assert.DoesNotContain('\uFFFD', emoji.Text);
+
+        var fits = VisionSummary.TruncateForPrompt("短摘要", 30);
+        Assert.False(fits.Truncated);
+        Assert.Equal("短摘要", fits.Text);
+    }
+
+    [Fact]
+    public void Prompt_truncation_is_per_line_for_multiple_images()
+    {
+        var combined = new string('甲', 30) + "\n" + new string('乙', 30);
+
+        var prompt = VisionSummary.TruncateForPrompt(combined, 20);
+
+        Assert.True(prompt.Truncated);
+        Assert.Equal(new string('甲', 20) + "\n" + new string('乙', 20), prompt.Text);
     }
 
     [Theory]
@@ -115,9 +132,7 @@ public sealed class VisionFingerprintTests
     [InlineData("\"\"''")]
     public void Punctuation_or_empty_summary_is_treated_as_empty(string raw)
     {
-        var normalized = VisionSummary.NormalizeAndTruncate(raw, 30);
-
-        Assert.True(normalized.IsEmpty);
+        Assert.Equal(string.Empty, VisionSummary.Normalize(raw));
     }
 
     [Fact]

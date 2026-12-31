@@ -183,9 +183,10 @@ public sealed class VisionRecognitionTests
     }
 
     [Fact]
-    public async Task Summary_is_truncated_to_max_chars()
+    public async Task Summary_cache_keeps_full_text_while_injection_is_truncated_without_marker()
     {
-        var vision = FakeVisionEngine.Returning(new string('长', 100));
+        var full = new string('长', 100);
+        var vision = FakeVisionEngine.Returning(full);
         await using var h = Create(vision, p => p["image_ds_max_chars"] = 20);
         UseBytes(h);
 
@@ -195,10 +196,30 @@ public sealed class VisionRecognitionTests
 
         var tail = Assert.Single(h.Model.Requests).Messages[^1].Content;
         Assert.Contains(new string('长', 20), tail);
-        Assert.Contains(VisionSummary.TruncatedMarker, tail);
         Assert.DoesNotContain(new string('长', 21), tail);
+        Assert.DoesNotContain("…", tail);
+        Assert.DoesNotContain("已截断", tail);
+
+        // 缓存保留模型输出全文（不截断、不追加标记），注入对话时用当前上限截断。
         var row = Assert.Single(h.VisionCache.ListCache(null, null, "recent", 0, 10));
-        Assert.EndsWith(VisionSummary.TruncatedMarker, row.Summary);
+        Assert.Equal(full, row.Summary);
+        Assert.Equal(100, row.CharCount);
+        Assert.Equal(1, vision.CallCount);
+
+        // 第二轮命中缓存：不再调用 API，缓存仍是全文，注入仍是前 20 字。
+        await h.SendImageAsync("再看");
+        h.Clock.Advance(5);
+        await h.Runtime.TickAsync();
+
+        Assert.Equal(1, vision.CallCount);
+        var secondTail = h.Model.Requests[^1].Messages[^1].Content;
+        Assert.Contains(new string('长', 20), secondTail);
+        Assert.DoesNotContain(new string('长', 21), secondTail);
+        Assert.DoesNotContain("已截断", secondTail);
+        var cached = Assert.Single(h.VisionCache.ListCache(null, null, "recent", 0, 10));
+        Assert.Equal(full, cached.Summary);
+        Assert.Equal(1, h.Db.ScalarLong("SELECT hit_count FROM vision_cache LIMIT 1"));
+        Assert.Equal(1, h.Db.ScalarLong("SELECT COUNT(*) FROM vision_log WHERE result='hit'"));
     }
 
     [Fact]

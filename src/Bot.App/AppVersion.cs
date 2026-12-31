@@ -13,7 +13,7 @@ internal static class AppVersion
         var informational = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
         if (!string.IsNullOrWhiteSpace(informational))
         {
-            // 带源码信息的构建会形如 "0.2.1+abcdef"，配置页只显示版本主体。
+            // 带源码信息的构建会形如 "0.2.2+abcdef"，配置页只显示版本主体。
             return informational.Split('+', 2)[0].Trim();
         }
 

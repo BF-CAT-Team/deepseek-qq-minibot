@@ -183,67 +183,116 @@ public static class ToolProtocol
     }
 
     /// <summary>
-    /// 把搜索词里配置的日期词替换为当天的本地日期（yyyy-MM-dd）。
-    /// 多个日期词同时命中时只在最早命中处保留一个日期，其余命中词删除。
+    /// 把搜索词里配置的日期词替换为对应的本地日期（yyyy-MM-dd）。
+    /// 每个词可写成“词=偏移天数”（0=当天，负数为过去，正数为未来）；不带偏移的词等同于偏移 0。
+    /// 同一位置最长词优先；同一日期只保留最早出现的一处，不同日期各自按原位置替换。
     /// </summary>
     public static string ReplaceRecencyWordsWithDate(string? query, DateTimeOffset now, IReadOnlyList<string> words)
     {
         var text = query ?? string.Empty;
-        var tokens = (words ?? Array.Empty<string>())
-            .Where(w => !string.IsNullOrWhiteSpace(w))
-            .Select(w => w.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(w => w.Length)
-            .ToArray();
-        if (text.Length == 0 || tokens.Length == 0)
+        var tokens = ParseDateWords(words);
+        if (text.Length == 0 || tokens.Count == 0)
         {
             return text;
         }
 
-        var firstIndex = -1;
-        string? firstWord = null;
-        foreach (var word in tokens)
+        var localDate = now.ToLocalTime().Date;
+        var emittedDates = new HashSet<string>(StringComparer.Ordinal);
+        var builder = new StringBuilder(text.Length + 16);
+        var i = 0;
+        while (i < text.Length)
         {
-            var index = text.IndexOf(word, StringComparison.OrdinalIgnoreCase);
-            if (index < 0)
+            var matched = false;
+            foreach (var (word, offset) in tokens)
             {
-                continue;
+                if (i + word.Length > text.Length
+                    || string.Compare(text, i, word, 0, word.Length, StringComparison.OrdinalIgnoreCase) != 0)
+                {
+                    continue;
+                }
+
+                var date = TryFormatDate(localDate, offset);
+                if (date is not null)
+                {
+                    if (emittedDates.Add(date))
+                    {
+                        builder.Append(date);
+                    }
+                }
+                else
+                {
+                    builder.Append(word);
+                }
+
+                i += word.Length;
+                matched = true;
+                break;
             }
 
-            if (firstIndex < 0 || index < firstIndex
-                || (index == firstIndex && word.Length > (firstWord?.Length ?? 0)))
+            if (!matched)
             {
-                firstIndex = index;
-                firstWord = word;
+                builder.Append(text[i]);
+                i++;
             }
         }
 
-        if (firstIndex < 0 || firstWord is null)
-        {
-            return text;
-        }
-
-        var remainder = text[(firstIndex + firstWord.Length)..];
-        foreach (var word in tokens)
-        {
-            remainder = RemoveAll(remainder, word);
-        }
-
-        var date = now.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        return CollapseSpaces(text[..firstIndex] + date + remainder);
+        return CollapseSpaces(builder.ToString());
     }
 
-    private static string RemoveAll(string text, string word)
+    /// <summary>解析一条日期词配置：裸词=偏移 0；或“词=整数偏移”（全角等号也接受）。格式无效返回 false。</summary>
+    public static bool TryParseDateWordEntry(string? raw, out string word, out int offset)
     {
-        while (true)
+        word = string.Empty;
+        offset = 0;
+        if (string.IsNullOrWhiteSpace(raw))
         {
-            var next = text.Replace(word, string.Empty, StringComparison.OrdinalIgnoreCase);
-            if (next.Length == text.Length)
-            {
-                return next;
-            }
+            return false;
+        }
 
-            text = next;
+        var entry = raw.Trim();
+        var sep = entry.IndexOfAny(new[] { '=', '＝' });
+        if (sep < 0)
+        {
+            word = entry;
+            return true;
+        }
+
+        var head = entry[..sep].Trim();
+        if (head.Length == 0
+            || !int.TryParse(entry[(sep + 1)..].Trim(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out offset))
+        {
+            return false;
+        }
+
+        word = head;
+        return true;
+    }
+
+    private static List<(string Word, int Offset)> ParseDateWords(IReadOnlyList<string>? words)
+    {
+        var tokens = new List<(string Word, int Offset)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in words ?? Array.Empty<string>())
+        {
+            if (TryParseDateWordEntry(raw, out var word, out var offset) && seen.Add(word))
+            {
+                tokens.Add((word, offset));
+            }
+        }
+
+        tokens.Sort((a, b) => b.Word.Length.CompareTo(a.Word.Length));
+        return tokens;
+    }
+
+    private static string? TryFormatDate(DateTime localDate, int offset)
+    {
+        try
+        {
+            return localDate.AddDays(offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
         }
     }
 

@@ -50,6 +50,7 @@ public sealed class ImageTextTests
         Assert.StartsWith(new string('字', 100), normalized.Text);
         Assert.EndsWith(ImageTextProcessor.TruncatedMarker, normalized.Text);
         Assert.Equal(100 + ImageTextProcessor.TruncatedMarker.Length, normalized.Text.Length);
+        Assert.Equal(new string('字', 100) + "…", ImageTextProcessor.StripTruncatedLabel(normalized.Text));
     }
 
     [Fact]

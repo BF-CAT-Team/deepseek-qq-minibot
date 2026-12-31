@@ -13,15 +13,18 @@ public static class UsageReport
         builder.Append("📊 机器人用量（本地日志，截至 ")
             .Append(localNow.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture))
             .AppendLine("）");
-        AppendSection(builder, "今日", today);
-        AppendSection(builder, "累计", all);
+        AppendSection(builder, "今日", today, cost.Today, search.Today, vision.Today);
+        AppendSection(builder, "累计", all, cost.All, search.All, vision.All);
+        builder.AppendLine();
 
         builder.Append("联网搜索：今日 ").Append(Format(search.Today.ExecutedSearches))
             .Append(" 次 · 累计 ").Append(Format(search.All.ExecutedSearches)).AppendLine(" 次");
         builder.Append("  额外消耗：今日 ").Append(Format(search.Today.TotalTokens))
-            .Append(" Token / ¥").Append(Yuan(search.Today.TotalYuan))
+            .Append(" Token / 模型费 ¥").Append(Yuan(search.Today.ModelYuan))
             .Append(" · 累计 ").Append(Format(search.All.TotalTokens))
-            .Append(" Token / ¥").Append(Yuan(search.All.TotalYuan)).AppendLine("（含搜索费）");
+            .Append(" Token / 模型费 ¥").Append(Yuan(search.All.ModelYuan)).AppendLine();
+        builder.Append("  搜索费：今日 ¥").Append(Yuan(search.Today.SearchApiFeeYuan))
+            .Append(" · 累计 ¥").Append(Yuan(search.All.SearchApiFeeYuan)).AppendLine();
         if (search.All.MissingUsageSearches > 0)
         {
             var withUsage = Math.Max(0, search.All.ExecutedSearches - search.All.MissingUsageSearches);
@@ -38,39 +41,18 @@ public static class UsageReport
             .Append(" Token / ¥").Append(Yuan(vision.Today.TotalYuan))
             .Append(" · 累计 ").Append(Format(vision.All.TotalTokens))
             .Append(" Token / ¥").Append(Yuan(vision.All.TotalYuan)).AppendLine();
-
-        AppendCost(builder, cost, search, vision);
-        return builder.ToString().TrimEnd();
-    }
-
-    private static void AppendCost(StringBuilder builder, CostEstimate cost,
-        SearchUsageEstimate search, VisionUsageEstimate vision)
-    {
-        var todayPeak = cost.Today.PeakYuan + vision.Today.PeakYuan;
-        var todayOffPeak = cost.Today.OffPeakYuan + vision.Today.OffPeakYuan;
-        var allPeak = cost.All.PeakYuan + vision.All.PeakYuan;
-        var allOffPeak = cost.All.OffPeakYuan + vision.All.OffPeakYuan;
-        var todaySearchFee = search.Today.SearchApiFeeYuan;
-        var allSearchFee = search.All.SearchApiFeeYuan;
-
-        builder.Append("费用估算（含识图与搜索费，按官方当前牌价，仅供参考；deepseek-chat 按 Flash 计）：").AppendLine();
-        builder.Append("  今日 ¥").Append(Yuan(todayPeak + todayOffPeak + todaySearchFee))
-            .Append("（模型高峰 ¥").Append(Yuan(todayPeak))
-            .Append(" / 模型低谷 ¥").Append(Yuan(todayOffPeak))
-            .Append(" / 搜索费 ¥").Append(Yuan(todaySearchFee)).AppendLine("）");
-        builder.Append("  累计 ¥").Append(Yuan(allPeak + allOffPeak + allSearchFee))
-            .Append("（模型高峰 ¥").Append(Yuan(allPeak))
-            .Append(" / 模型低谷 ¥").Append(Yuan(allOffPeak))
-            .Append(" / 搜索费 ¥").Append(Yuan(allSearchFee)).AppendLine("）");
         if (cost.All.UnpricedRequests > 0 || vision.All.UnpricedCalls > 0 || search.All.UnpricedStages > 0)
         {
             builder.Append("  另有未识别模型：请求 ").Append(Format(cost.All.UnpricedRequests))
                 .Append(" 次 / 识图 ").Append(Format(vision.All.UnpricedCalls))
                 .Append(" 次 / 搜索阶段 ").Append(Format(search.All.UnpricedStages)).AppendLine(" 个，未计入估算");
         }
+
+        return builder.ToString().TrimEnd();
     }
 
-    private static void AppendSection(StringBuilder builder, string label, UsageTotals stats)
+    private static void AppendSection(StringBuilder builder, string label, UsageTotals stats,
+        CostBreakdown cost, SearchUsageTotals search, VisionUsageTotals vision)
     {
         builder.Append(label)
             .Append("：调用 ").Append(Format(stats.Requests))
@@ -92,7 +74,22 @@ public static class UsageReport
         builder.Append("  缓存命中 ").Append(Format(stats.CacheHitTokens))
             .Append("（").Append((stats.CacheHitRatio * 100).ToString("0.0", CultureInfo.InvariantCulture))
             .Append("%），未命中 ").Append(Format(stats.CacheMissTokens)).AppendLine();
+        AppendCostLine(builder, "  费用估算 ¥", CostParts(cost, search, vision));
     }
+
+    private static void AppendCostLine(StringBuilder builder, string prefix,
+        (decimal Peak, decimal OffPeak, decimal SearchFee) parts)
+    {
+        var total = parts.Peak + parts.OffPeak + parts.SearchFee;
+        builder.Append(prefix).Append(Yuan(total))
+            .Append("（模型高峰 ¥").Append(Yuan(parts.Peak))
+            .Append(" / 模型低谷 ¥").Append(Yuan(parts.OffPeak))
+            .Append(" / 搜索费 ¥").Append(Yuan(parts.SearchFee)).AppendLine("）");
+    }
+
+    private static (decimal Peak, decimal OffPeak, decimal SearchFee) CostParts(
+        CostBreakdown cost, SearchUsageTotals search, VisionUsageTotals vision) =>
+        (cost.PeakYuan + vision.PeakYuan, cost.OffPeakYuan + vision.OffPeakYuan, search.SearchApiFeeYuan);
 
     private static string Format(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
 

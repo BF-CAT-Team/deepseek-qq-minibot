@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Bot.Core.Runtime;
 
 namespace Bot.Core.Config;
 
@@ -127,12 +128,21 @@ public static class ParamRegistry
             "联网搜索使用的最大结果条数；传给 Search API 的 count，也是交给总结子对话的条数上限",
             JsonValue.Create(3), 1, 10),
         new("web_search_date_words", ParamType.StringList, CatTools,
-            "搜索词里自动替换成当天日期的词，用英文逗号分隔；留空=不替换。多个词同时命中只保留一个日期，默认：最新,实时,今日,今天",
+            "搜索词里自动替换成日期的词，用英文逗号分隔；每项写成“词=偏移天数”（0=当天，-1=昨天，1=明天），只写词等同偏移 0；留空=不替换。同一位置最长词优先，同一日期只保留最早一处，不同日期各自替换。默认：今天=0,今日=0,最新=0,实时=0,昨天=-1,昨日=-1,前天=-2,前日=-2,大前天=-3,明天=1,明日=1,后天=2,大后天=3",
             new JsonArray(
-                JsonValue.Create("最新"),
-                JsonValue.Create("实时"),
-                JsonValue.Create("今日"),
-                JsonValue.Create("今天"))),
+                JsonValue.Create("今天=0"),
+                JsonValue.Create("今日=0"),
+                JsonValue.Create("最新=0"),
+                JsonValue.Create("实时=0"),
+                JsonValue.Create("昨天=-1"),
+                JsonValue.Create("昨日=-1"),
+                JsonValue.Create("前天=-2"),
+                JsonValue.Create("前日=-2"),
+                JsonValue.Create("大前天=-3"),
+                JsonValue.Create("明天=1"),
+                JsonValue.Create("明日=1"),
+                JsonValue.Create("后天=2"),
+                JsonValue.Create("大后天=3"))),
         new("web_search_summary_max_chars", ParamType.Int, CatTools,
             "总结子对话输出的摘要最大字数；提示词和程序截断都会限制在这个长度内",
             JsonValue.Create(50), 20, 500),
@@ -158,7 +168,7 @@ public static class ParamRegistry
             "图片识别方式：off=关闭；ocr=本机 Windows OCR（读图片里的文字；无 OCR 精简版不可用）；ds=DeepSeek 识图（概括图片/表情包内容，并写入会话）。同一时间只启用一种；ds 模式只识别真正进入对话的图片（回复、背景或环境历史用到的图片；@/回复机器人的纯图会直接识图），不进入对话的图片不会调用 API。识别失败/超时/空结果一律按没有图片处理；摘要只进动态尾部/历史，不进冻结前缀。",
             JsonValue.Create("off"), Choices: new[] { "off", "ocr", "ds" }),
         new("image_ocr_max_chars", ParamType.Int, CatVision,
-            "【OCR 模式】每张图片 OCR 文字上限（字符，规范化后计数）；超出截断并加“已截断”标记",
+            "【OCR 模式】每张图片 OCR 文字上限（字符，规范化后计数）；超出截断，内部保留截断标记，注入对话时去掉“（已截断）”字样",
             JsonValue.Create(300), 20, 1000),
         new("image_ocr_max_images", ParamType.Int, CatVision,
             "【OCR 模式】每条消息最多识别几张图片（超出部分忽略）",
@@ -170,7 +180,7 @@ public static class ParamRegistry
             "【DS 模式】识图模型；需要支持图片输入的模型（官方 deepseek-flash 支持，deepseek-v4-pro 不支持）。空=deepseek-flash",
             JsonValue.Create("deepseek-flash")),
         new("image_ds_max_chars", ParamType.Int, CatVision,
-            "【DS 模式】每张图片识图摘要的最大字数（提示词约束 + 程序硬截断）；默认 30，超出加“已截断”标记",
+            "【DS 模式】每张图片摘要的字数上限：提示词要求模型不超过该字数；注入对话时也按该字数截断（不带省略号/“（已截断）”字样，截断状态仅作内部标记）；缓存保留模型输出的完整识图结果、不按字数截断。默认 30，10–200",
             JsonValue.Create(30), 10, 200),
         new("image_ds_detail", ParamType.String, CatVision,
             "【DS 模式】图片细节级别：low=缩到 512×512（更省 token，默认）；original=保留原图（每张最多约 1024 token）",
@@ -539,6 +549,16 @@ public static class ConfigResolver
                     {
                         Warn(warnings, $"参数 {spec.Name} 不是列表，已回退默认值");
                         set.Set(spec.Name, spec.Default?.DeepClone());
+                    }
+                    else if (spec.Name == "web_search_date_words")
+                    {
+                        foreach (var entry in set.GetStringList(spec.Name))
+                        {
+                            if (!ToolProtocol.TryParseDateWordEntry(entry, out _, out _))
+                            {
+                                Warn(warnings, $"参数 {spec.Name} 的项“{entry}”格式无效，应为 词 或 词=整数偏移（如 昨天=-1），该项不会生效");
+                            }
+                        }
                     }
 
                     break;

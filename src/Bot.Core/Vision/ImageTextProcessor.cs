@@ -21,7 +21,9 @@ public static class ImageTextProcessor
 {
     public const string PromptLabel = "【图片OCR文字（可能有误）】";
 
-    public const string TruncatedMarker = "…（已截断）";
+    public const string TruncatedLabel = "（已截断）";
+
+    public const string TruncatedMarker = "…" + TruncatedLabel;
 
     private static readonly Regex WhitespaceRun = new(@"\s+", RegexOptions.Compiled);
     private static readonly Regex InvisibleFormatChars = new(@"[\u200B-\u200D\uFEFF]", RegexOptions.Compiled);
@@ -93,6 +95,19 @@ public static class ImageTextProcessor
 
         var head = builder.ToString().TrimEnd();
         return new ImageTextNormalization(head + TruncatedMarker, true);
+    }
+
+    /// <summary>注入对话时只保留省略号，去掉“（已截断）”字样。</summary>
+    public static string StripTruncatedLabel(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        return text.EndsWith(TruncatedLabel, StringComparison.Ordinal)
+            ? text[..^TruncatedLabel.Length]
+            : text;
     }
 
     private static string NormalizeLine(string line)

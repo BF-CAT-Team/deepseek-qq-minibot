@@ -454,7 +454,7 @@ public sealed class EffectiveConfig
     /// <summary>Search API 请求条数，也是交给总结子对话的结果条数上限。</summary>
     public int WebSearchMaxResults => Params.GetInt("web_search_max_results");
 
-    /// <summary>搜索词中命中后会被替换为当天日期的词（英文逗号分隔配置，空=不替换）。</summary>
+    /// <summary>搜索词中命中后会被替换为日期的词，可带偏移天数：裸词=当天，“昨天=-1”“明天=1”（英文逗号分隔配置，空=不替换）。</summary>
     public IReadOnlyList<string> WebSearchDateWords => Params.GetStringList("web_search_date_words");
 
     /// <summary>总结子对话摘要的最大字数（提示词约束 + 程序硬截断）。</summary>

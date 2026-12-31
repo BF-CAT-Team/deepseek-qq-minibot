@@ -310,6 +310,7 @@ public static class Schema
           injected_block    TEXT,
           usage_json        TEXT,
           final_reply       TEXT NOT NULL DEFAULT '',
+          history_hidden    INTEGER NOT NULL DEFAULT 0,
           created_at        INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS ix_tool_trace_session ON tool_trace(session_id, id);
