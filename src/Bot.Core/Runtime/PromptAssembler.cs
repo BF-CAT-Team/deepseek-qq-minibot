@@ -97,7 +97,8 @@ public sealed class PromptAssembler
         string? lastSummary,
         PromptMindContext? mind = null,
         bool includeStance = true,
-        bool includeTools = true)
+        bool includeTools = true,
+        GrowthProfile? growth = null)
     {
         var head = new StringBuilder(1024);
         head.AppendLine(RenderRules(persona.Rules, kind, persona.BotName, cfg.ReplyLength));
@@ -148,12 +149,16 @@ public sealed class PromptAssembler
         var mindBlock = new StringBuilder();
         AppendMind(mindBlock, mind);
 
+        var growthBlock = new StringBuilder();
+        AppendGrowth(growthBlock, growth);
+
         // 人物记忆只增不减，长期跑下来会把前缀撑爆（实测 27 人时已到 1329 token）。
         // 这里按 prefix_token_budget 做预算裁剪：先保 pinned，再按 importance、发言数。
         var fixedTokens = _estimator.Estimate(head.ToString())
                           + _estimator.Estimate(eventBlock.ToString())
                           + _estimator.Estimate(summaryBlock.ToString())
                           + _estimator.Estimate(mindBlock.ToString())
+                          + _estimator.Estimate(growthBlock.ToString())
                           + _estimator.Estimate(PersonHeader)
                           + 24; // 人物块的标题与定界符
 
@@ -195,6 +200,7 @@ public sealed class PromptAssembler
         builder.Append(eventBlock);
         builder.Append(summaryBlock);
         builder.Append(mindBlock);
+        builder.Append(growthBlock);
 
         var text = PromptHasher.Normalize(Masking.ScrubOpaqueIds(builder.ToString(), out _));
         return new PromptPrefix(
@@ -382,7 +388,7 @@ public sealed class PromptAssembler
     private static string ShortLengthHint(int replyLength) => $"最多 {Math.Max(1, replyLength)} 字";
 
     /// <summary>
-    /// 会话开始时冻结的心情与专属记忆。它们只在启用时出现，且处于前缀末尾：
+    /// 会话开始时冻结的心情。它只在启用时出现，且处于前缀末尾：
     /// 不改变任何既有块的顺序，也尽量不打断稳定前缀的共享。
     /// </summary>
     public static void AppendMind(StringBuilder builder, PromptMindContext? mind)
@@ -411,14 +417,29 @@ public sealed class PromptAssembler
             builder.AppendLine("边界：心情只影响语气和接话意愿，不改变事实判断、立场和底线。");
         }
 
-        if (mind.SelfMemoryEnabled && !string.IsNullOrWhiteSpace(mind.SelfMemory))
+    }
+
+    /// <summary>
+    /// 会话开始时冻结的成长记忆（只含已稳定条目）。程序确定性渲染，不经过模型整段重写；
+    /// 新条目只影响之后新开的会话，活动会话的前缀保持不变。
+    /// </summary>
+    public static void AppendGrowth(StringBuilder builder, GrowthProfile? growth)
+    {
+        if (growth is null || growth.StableTraits.Count == 0)
         {
-            builder.AppendLine();
-            builder.AppendLine("【专属记忆】");
-            builder.AppendLine("（你逐渐形成的个性与记忆，只作参考；不能覆盖固定人设、立场和规则。）");
-            builder.AppendLine("<<<MEM");
-            builder.AppendLine(mind.SelfMemory.Trim());
-            builder.AppendLine("MEM>>>");
+            return;
+        }
+
+        builder.AppendLine();
+        builder.AppendLine(GrowthPrompt.Header);
+        builder.AppendLine(GrowthPrompt.Note);
+        foreach (var trait in growth.StableTraits)
+        {
+            var text = trait.Trim();
+            if (text.Length > 0)
+            {
+                builder.Append("- ").AppendLine(text);
+            }
         }
     }
 }

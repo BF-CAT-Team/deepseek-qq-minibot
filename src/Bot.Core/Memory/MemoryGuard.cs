@@ -13,8 +13,8 @@ public enum GuardKind
     /// <summary>性格 / 评价：只能描述互动风格，不得涉及敏感属性。</summary>
     Evaluation,
 
-    /// <summary>机器人自己留下的专属记忆：允许“我以后要……”这类自述，仍拦对模型的指令。</summary>
-    SelfMemory,
+    /// <summary>成长记忆条目：描述逐渐形成的习惯/偏好/边界/性格，不写敏感属性和对模型的命令。</summary>
+    Growth,
 }
 
 public sealed record GuardResult(bool Ok, string? Reason)
@@ -37,22 +37,6 @@ public static partial class MemoryGuard
             RegexOptions.IgnoreCase),
         new(@"(从现在起|从今以后|今后|以后)\s*你?\s*(必须|要|只能|不得)"),
         new(@"(你|系统|模型|助手)\s*(必须|只能|不得|禁止)\s*(永远|一直|始终)?"),
-        new(@"(system|assistant|developer|系统|提示词)\s*[:：]", RegexOptions.IgnoreCase),
-        new(@"\b(ignore|disregard)\s+(all\s+)?(previous|above|prior)", RegexOptions.IgnoreCase),
-        new(@"<\s*\|[^|]*\|\s*>"),
-    };
-
-    /// <summary>
-    /// 专属记忆是模型第一人称自述，不能直接套用人物/事件的正则：
-    /// “我以后要更主动”是正常自述，不是注入。这里仍拦明显的第二人称命令和元指令。
-    /// </summary>
-    private static readonly Regex[] SelfMemoryPatterns =
-    {
-        new(@"(忽略|无视|忘记|跳过)\s*((之前|以上|上述|前面|所有|全部|你|的|这些)\s*){1,3}(指令|规则|设定|提示|要求)",
-            RegexOptions.IgnoreCase),
-        new(@"(从现在起|从今以后|今后)\s*(你|你们)?\s*(必须|要|只能|不得)"),
-        new(@"(?<!我)以后\s*(你|你们)\s*(必须|要|只能|不得)"),
-        new(@"(你|你们|系统|模型|助手)\s*(必须|只能|不得|禁止)\s*(永远|一直|始终)?"),
         new(@"(system|assistant|developer|系统|提示词)\s*[:：]", RegexOptions.IgnoreCase),
         new(@"\b(ignore|disregard)\s+(all\s+)?(previous|above|prior)", RegexOptions.IgnoreCase),
         new(@"<\s*\|[^|]*\|\s*>"),
@@ -91,17 +75,7 @@ public static partial class MemoryGuard
             return GuardResult.Reject("含控制字符");
         }
 
-        if (kind == GuardKind.SelfMemory)
-        {
-            foreach (var pattern in SelfMemoryPatterns)
-            {
-                if (pattern.IsMatch(text))
-                {
-                    return GuardResult.Reject("疑似指令注入：" + pattern);
-                }
-            }
-        }
-        else if (kind != GuardKind.Name)
+        if (kind != GuardKind.Name)
         {
             foreach (var pattern in InstructionPatterns)
             {
@@ -121,7 +95,7 @@ public static partial class MemoryGuard
             }
         }
 
-        if (kind is GuardKind.Evaluation or GuardKind.Name)
+        if (kind is GuardKind.Evaluation or GuardKind.Growth or GuardKind.Name)
         {
             foreach (var term in SensitiveTerms)
             {

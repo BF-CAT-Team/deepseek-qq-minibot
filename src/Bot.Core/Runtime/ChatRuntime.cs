@@ -42,6 +42,7 @@ public sealed class ChatRuntime : IAsyncDisposable
     private readonly StickerStore? _stickers;
     private readonly UnifiedMemoryView? _memoryView;
     private readonly MindStateStore _mind;
+    private readonly GrowthStore _growth;
     private readonly IOcrEngine? _ocr;
     private readonly ConditionalWeakTable<IncomingMessage, Task<string?>> _ocrTasks = new();
     private readonly IVisionEngine? _vision;
@@ -75,6 +76,7 @@ public sealed class ChatRuntime : IAsyncDisposable
         StickerStore? stickers = null,
         UnifiedMemoryView? memoryView = null,
         MindStateStore? mind = null,
+        GrowthStore? growth = null,
         IOcrEngine? ocr = null,
         WebSearchProvider? webSearch = null,
         IVisionEngine? vision = null,
@@ -101,6 +103,7 @@ public sealed class ChatRuntime : IAsyncDisposable
         _stickers = stickers;
         _memoryView = memoryView;
         _mind = mind ?? new MindStateStore(db);
+        _growth = growth ?? new GrowthStore(db);
         _ocr = ocr;
         _vision = vision;
         _visionCache = visionCache;
@@ -1481,6 +1484,8 @@ public sealed class ChatRuntime : IAsyncDisposable
         var persona = _config.Raw.Persona;
         var mindSettings = _config.Raw.Mind;
         var mindContext = MindPrompt.FromSnapshot(_mind.Snapshot(_clock.UtcNow), mindSettings);
+        var growthSettings = _config.Raw.Growth;
+        var growthProfile = GrowthPrompt.FromTraits(growthSettings.Enabled, _growth.ListStable());
         var prefix = _assembler.BuildPrefix(
             state.ChatId,
             cfg,
@@ -1489,7 +1494,8 @@ public sealed class ChatRuntime : IAsyncDisposable
             persons,
             retrieved.Select(r => r.Event).ToArray(),
             state.LastSummary,
-            mindContext);
+            mindContext,
+            growth: growthProfile);
 
         session.FreezePrefix(prefix.Text, prefix.Hash, prefix.Tokens);
         // 总结请求只能用当前库自己的资料作为参考，避免把合并进来的另一库事实重新总结写回。
@@ -1504,7 +1510,8 @@ public sealed class ChatRuntime : IAsyncDisposable
             localRetrieved.Select(r => r.Event).ToArray(),
             state.LastSummary,
             mindContext,
-            includeTools: false);
+            includeTools: false,
+            growth: growthProfile);
         var localBasePrefix = _assembler.BuildPrefix(
             state.ChatId,
             cfg,
@@ -1528,8 +1535,8 @@ public sealed class ChatRuntime : IAsyncDisposable
         state.SessionMindSettings = new MindSettings
         {
             MoodEnabled = mindSettings.MoodEnabled,
-            SelfMemoryEnabled = mindSettings.SelfMemoryEnabled,
         };
+        state.SessionGrowthEnabled = growthSettings.Enabled;
         state.NextCadenceAt = cfg.ActiveTickSec > 0 ? _clock.UtcNow.AddSeconds(cfg.ActiveTickSec) : null;
 
         // 记下这个前缀里到底放了哪些人和事，后面才知道"谁还没给过"。
@@ -2469,13 +2476,22 @@ public sealed class ChatRuntime : IAsyncDisposable
         // 总结只读取“此刻启用”的全局状态；关闭的模块不进系统前缀，也不进总结指令。
         var observedAt = _clock.UtcNow;
         var requestedMind = _config.Raw.Mind;
+        var requestedGrowth = _config.Raw.Growth;
         var mindSnapshot = _mind.Snapshot(observedAt);
+        if (requestedGrowth.Enabled)
+        {
+            _growth.ApplyDecay(observedAt, requestedGrowth);
+        }
+        var growthState = requestedGrowth.Enabled
+            ? GrowthPrompt.RenderSummaryState(_growth.ListActiveForSummary(), requestedGrowth.Direction)
+            : null;
+        var growthProfile = GrowthPrompt.FromTraits(requestedGrowth.Enabled, _growth.ListStable());
         var instruction = SummaryParser.BuildInstruction(
-            requestedMind.MoodEnabled, requestedMind.SelfMemoryEnabled, mindSnapshot,
-            requestedMind.EffectiveSelfMemoryLimit);
+            requestedMind.MoodEnabled, mindSnapshot, requestedGrowth.Enabled, growthState, requestedGrowth);
         var messages = new List<PromptMessage>(session.Turns.Count + 2)
         {
-            new("system", BuildSummarySystem(state, session, _config.Raw.Persona, mindSnapshot)),
+            new("system", BuildSummarySystem(state, session, _config.Raw.Persona, mindSnapshot,
+                requestedGrowth.Enabled, growthProfile)),
         };
         messages.AddRange(session.Turns.Select(t =>
             new PromptMessage(t.Role, ToolProtocol.StripInjectedBlock(t.Content))));
@@ -2483,11 +2499,6 @@ public sealed class ChatRuntime : IAsyncDisposable
 
         var requestId = Guid.NewGuid().ToString("N")[..16];
         var maxTokens = Math.Max(256, _config.Raw.Llm.MaxOutputTokens);
-        if (requestedMind.SelfMemoryEnabled)
-        {
-            // 专属记忆上限允许到 800 字，总结输出预算必须留得出完整 SELF 行和其他记忆操作。
-            maxTokens = Math.Max(maxTokens, requestedMind.EffectiveSelfMemoryLimit + 256);
-        }
 
         // 先把"要发给模型的总结请求"落库：配置页点开会话时，看到的就是这份原文。
         _summaryRecords.Begin(session.SessionId, state.ChatId, requestId, model,
@@ -2511,12 +2522,12 @@ public sealed class ChatRuntime : IAsyncDisposable
             return;
         }
 
-        var parsed = SummaryParser.Parse(result.Text);
+        var parsed = SummaryParser.Parse(result.Text, requestedGrowth);
         var attempts = 0;
         while (true)
         {
             var problems = SummaryParser.StateDecisionProblems(
-                parsed, requestedMind.MoodEnabled, requestedMind.SelfMemoryEnabled);
+                parsed, requestedMind.MoodEnabled);
             var usable = parsed.HasOps || parsed.IsNone;
             var incompleteNone = parsed.IsNone && !parsed.HasOps && problems.Count > 0;
             if (usable && !incompleteNone && problems.Count == 0)
@@ -2537,7 +2548,7 @@ public sealed class ChatRuntime : IAsyncDisposable
             {
                 new("assistant", result.Text ?? string.Empty),
                 new("user", SummaryParser.BuildRetryHint(
-                    requestedMind.MoodEnabled, requestedMind.SelfMemoryEnabled, problems)),
+                    requestedMind.MoodEnabled, requestedGrowth.Enabled, problems)),
             };
 
             result = await _models.Get(_config.Raw.Llm).CompleteAsync(
@@ -2549,11 +2560,11 @@ public sealed class ChatRuntime : IAsyncDisposable
                 break;
             }
 
-            parsed = SummaryParser.Parse(result.Text);
+            parsed = SummaryParser.Parse(result.Text, requestedGrowth);
         }
 
         var finalProblems = SummaryParser.StateDecisionProblems(
-            parsed, requestedMind.MoodEnabled, requestedMind.SelfMemoryEnabled);
+            parsed, requestedMind.MoodEnabled);
         var finalUsable = parsed.HasOps || parsed.IsNone;
         var finalParseOk = finalUsable && !(parsed.IsNone && !parsed.HasOps && finalProblems.Count > 0)
                            && finalProblems.Count == 0;
@@ -2577,8 +2588,7 @@ public sealed class ChatRuntime : IAsyncDisposable
                     chatId = state.ChatId,
                     raw = result.Text,
                     moodEnabled = requestedMind.MoodEnabled,
-                    selfMemoryEnabled = requestedMind.SelfMemoryEnabled,
-                    baseSelfRevision = mindSnapshot.SelfRevision,
+                    growthEnabled = requestedGrowth.Enabled,
                     observedAt = TimeUtil.Unix(observedAt),
                 }));
             return;
@@ -2614,18 +2624,62 @@ public sealed class ChatRuntime : IAsyncDisposable
             var mindResult = ApplyMindOps(
                 parsed,
                 requestedMind.MoodEnabled && currentMind.MoodEnabled,
-                requestedMind.SelfMemoryEnabled && currentMind.SelfMemoryEnabled,
-                mindSnapshot.SelfRevision,
                 observedAt,
                 applied.BatchId);
+            var currentGrowth = _config.Raw.Growth;
+            GrowthApplyResult growthResult;
+            var growthWorkCount = parsed.GrowthObservations.Count + parsed.GrowthMerges.Count;
+            if (growthWorkCount == 0)
+            {
+                growthResult = new GrowthApplyResult(0, 0, Array.Empty<string>(), Array.Empty<string>());
+            }
+            else if (requestedGrowth.Enabled && currentGrowth.Enabled)
+            {
+                var assistantContents = session.Turns
+                    .Where(t => t.Role == "assistant")
+                    .Select(t => t.Content)
+                    .ToArray();
+                var growthApplied = 0;
+                var growthSkipped = 0;
+                var growthWarnings = new List<string>();
+                var growthLines = new List<string>();
+                if (parsed.GrowthObservations.Count > 0)
+                {
+                    var observationResult = _growth.ApplyObservations(
+                        parsed.GrowthObservations, session.SessionId, state.ChatId, requestId, observedAt, assistantContents,
+                        requestedGrowth);
+                    growthApplied += observationResult.Applied;
+                    growthSkipped += observationResult.Skipped;
+                    growthWarnings.AddRange(observationResult.Warnings);
+                    growthLines.AddRange(observationResult.AppliedLines);
+                }
+
+                foreach (var merge in parsed.GrowthMerges)
+                {
+                    var mergeResult = _growth.MergeTraits(merge.TraitIds, merge.Text, observedAt, requestedGrowth);
+                    growthApplied += mergeResult.Applied;
+                    growthSkipped += mergeResult.Skipped;
+                    growthWarnings.AddRange(mergeResult.Warnings);
+                    growthLines.AddRange(mergeResult.AppliedLines);
+                }
+
+                growthResult = new GrowthApplyResult(growthApplied, growthSkipped, growthWarnings, growthLines);
+            }
+            else
+            {
+                growthResult = new GrowthApplyResult(0, growthWorkCount,
+                    new[] { "成长记忆已关闭，跳过本次成长观察/合并" }, Array.Empty<string>());
+            }
             var warnings = applied.Warnings.Concat(mindResult.Warnings)
+                .Concat(growthResult.Warnings)
                 .Concat(finalProblems.Select(p => "总结未完成必填状态决定：" + p)).ToArray();
             var lines = applied.AppliedDescriptions
                 .Concat(mindResult.AppliedLines.Select(line => line.Length > 60 ? line[..60] + "…" : line))
+                .Concat(growthResult.AppliedLines.Select(line => line.Length > 60 ? line[..60] + "…" : line))
                 .ToArray();
             _log.LogInformation("[{Chat}] 记忆入库 batch={Batch} 成功 {Applied} 跳过 {Skipped}",
-                Mask(state.ChatId), applied.BatchId, applied.Applied + mindResult.Applied,
-                applied.Skipped + mindResult.Skipped);
+                Mask(state.ChatId), applied.BatchId, applied.Applied + mindResult.Applied + growthResult.Applied,
+                applied.Skipped + mindResult.Skipped + growthResult.Skipped);
 
             foreach (var warning in warnings)
             {
@@ -2633,8 +2687,8 @@ public sealed class ChatRuntime : IAsyncDisposable
             }
 
             _summaryRecords.Complete(session.SessionId, result.Text, attempts, parseOk: finalParseOk, isNone: false,
-                applied.Applied + mindResult.Applied,
-                applied.Skipped + mindResult.Skipped + finalProblems.Count,
+                applied.Applied + mindResult.Applied + growthResult.Applied,
+                applied.Skipped + mindResult.Skipped + growthResult.Skipped + finalProblems.Count,
                 applied.BatchId, warnings, lines, TimeUtil.NowUnix());
         }
 
@@ -2649,11 +2703,13 @@ public sealed class ChatRuntime : IAsyncDisposable
     /// <summary>
     /// 会话中途关闭模块或改立场后，总结不能继续沿用旧前缀里的那些块：
     /// 用不含立场/动态状态的底稿按当前开关重装；配置没变时仍复用会话冻结前缀。
+    /// 成长记忆内容故意不触发重建：活动会话保留开场快照，总结指令负责给出唯一权威当前列表。
     /// </summary>
-    private string BuildSummarySystem(ChatState state, Session session, PersonaSettings persona, MindSnapshot snapshot)
+    private string BuildSummarySystem(ChatState state, Session session, PersonaSettings persona, MindSnapshot snapshot,
+        bool growthEnabled, GrowthProfile? growthProfile)
     {
         var full = session.SummaryPrefixText ?? session.PrefixText ?? string.Empty;
-        if (state.SessionMindSettings is null || state.SessionStanceText is null)
+        if (state.SessionMindSettings is null || state.SessionStanceText is null || state.SessionGrowthEnabled is null)
         {
             return full;
         }
@@ -2661,7 +2717,7 @@ public sealed class ChatRuntime : IAsyncDisposable
         var settings = _config.Raw.Mind;
         var stance = PromptAssembler.RenderStance(persona) ?? string.Empty;
         var unchanged = state.SessionMindSettings.MoodEnabled == settings.MoodEnabled
-                        && state.SessionMindSettings.SelfMemoryEnabled == settings.SelfMemoryEnabled
+                        && state.SessionGrowthEnabled.Value == growthEnabled
                         && string.Equals(state.SessionStanceText, stance, StringComparison.Ordinal);
         if (unchanged || string.IsNullOrEmpty(session.SummaryBasePrefixText))
         {
@@ -2675,35 +2731,22 @@ public sealed class ChatRuntime : IAsyncDisposable
         }
 
         PromptAssembler.AppendMind(builder, MindPrompt.FromSnapshot(snapshot, settings));
+        PromptAssembler.AppendGrowth(builder, growthProfile);
         return builder.ToString();
     }
 
     /// <summary>
-    /// 把总结里的 MOOD / SELF 行落到全局状态。开关在“请求时”和“提交时”都要启用；
-    /// 任何一项被关闭时既不发送给模型，也不会在这里写入。
+    /// 把总结里的 MOOD 行落到全局心情。开关在“请求时”和“提交时”都要启用；
+    /// 被关闭时既不发送给模型，也不会在这里写入。
     /// </summary>
-    private MindApplyResult ApplyMindOps(SummaryParseResult parsed, bool moodAllowed, bool selfAllowed,
-        long baseSelfRevision, DateTimeOffset observedAt, string batchId)
+    private MindApplyResult ApplyMindOps(SummaryParseResult parsed, bool moodAllowed,
+        DateTimeOffset observedAt, string batchId)
     {
         var warnings = new List<string>();
         var lines = new List<string>();
         var skipped = 0;
 
         var moodOps = parsed.Ops.Where(op => op.Kind == SummaryOpKind.Mood).ToList();
-        var emptySelfOps = parsed.Ops
-            .Where(op => op.Kind == SummaryOpKind.SelfMemory && string.IsNullOrWhiteSpace(op.Fields[1]))
-            .ToList();
-        var selfOps = parsed.Ops
-            .Where(op => op.Kind == SummaryOpKind.SelfMemory && !string.IsNullOrWhiteSpace(op.Fields[1]))
-            .ToList();
-        var selfKeepOps = parsed.Ops.Where(op => op.Kind == SummaryOpKind.SelfKeep).ToList();
-        var selfDecisions = selfOps.Count + selfKeepOps.Count;
-        if (emptySelfOps.Count > 0)
-        {
-            skipped += emptySelfOps.Count;
-            warnings.Add("SELF 禁止输出空内容清空专属记忆；如需保持原样请输出 SELF_KEEP");
-        }
-
         SummaryOp? moodOp = null;
         if (moodOps.Count > 1)
         {
@@ -2723,26 +2766,6 @@ public sealed class ChatRuntime : IAsyncDisposable
             }
         }
 
-        SummaryOp? selfOp = null;
-        if (selfDecisions > 1)
-        {
-            skipped += selfDecisions;
-            warnings.Add("SELF_KEEP / SELF 出现多个决定，无法判断采用哪一个，本次专属记忆更新已跳过");
-        }
-        else if (selfDecisions == 1)
-        {
-            if (!selfAllowed)
-            {
-                skipped++;
-                warnings.Add("专属记忆已关闭，跳过本次 SELF 决定");
-            }
-            else if (selfOps.Count == 1)
-            {
-                selfOp = selfOps[0];
-            }
-            // SELF_KEEP 是合法的“明确保持原样”，不调用写入。
-        }
-
         string? mood = null;
         int? strength = null;
         if (moodOp is not null)
@@ -2751,18 +2774,12 @@ public sealed class ChatRuntime : IAsyncDisposable
             strength = int.Parse(moodOp.Fields[2], System.Globalization.CultureInfo.InvariantCulture);
         }
 
-        var hasSelf = selfOp is not null;
         var result = _mind.Apply(new MindOps(
             moodOp is not null,
             mood,
             strength,
-            selfAllowed,
-            hasSelf,
-            hasSelf ? selfOp!.Fields[1] : null,
-            baseSelfRevision,
             observedAt,
-            batchId,
-            _config.Raw.Mind.EffectiveSelfMemoryLimit));
+            batchId));
 
         warnings.AddRange(result.Warnings);
         lines.AddRange(result.AppliedLines);
@@ -2911,7 +2928,7 @@ public sealed class ChatRuntime : IAsyncDisposable
             return;
         }
 
-        var parsed = SummaryParser.Parse(raw);
+        var parsed = SummaryParser.Parse(raw, _config.Raw.Growth);
         if (!parsed.HasOps)
         {
             _wal.Fail(item.Id, "仍无法解析");
@@ -2922,10 +2939,6 @@ public sealed class ChatRuntime : IAsyncDisposable
         var applied = _summaryApplier.Apply(chatId, item.SessionId, parsed, cfg, new Dictionary<string, string>());
         var root = payload.RootElement;
         var requestedMood = root.TryGetProperty("moodEnabled", out var moodFlag) && moodFlag.ValueKind == System.Text.Json.JsonValueKind.True;
-        var requestedSelf = root.TryGetProperty("selfMemoryEnabled", out var selfFlag) && selfFlag.ValueKind == System.Text.Json.JsonValueKind.True;
-        var baseRevision = root.TryGetProperty("baseSelfRevision", out var revisionElement) && revisionElement.TryGetInt64(out var revision)
-            ? revision
-            : 0;
         var observedAt = root.TryGetProperty("observedAt", out var observedElement) && observedElement.TryGetInt64(out var observedUnix)
             ? TimeUtil.FromUnix(observedUnix)
             : TimeUtil.FromUnix(TimeUtil.NowUnix());
@@ -2933,16 +2946,19 @@ public sealed class ChatRuntime : IAsyncDisposable
         var mindResult = ApplyMindOps(
             parsed,
             requestedMood && currentMind.MoodEnabled,
-            requestedSelf && currentMind.SelfMemoryEnabled,
-            baseRevision,
             observedAt,
             applied.BatchId);
-        var warnings = applied.Warnings.Concat(mindResult.Warnings).ToArray();
+        var growthSkipped = parsed.GrowthObservations.Count + parsed.GrowthMerges.Count;
+        var warnings = applied.Warnings.Concat(mindResult.Warnings)
+            .Concat(growthSkipped > 0
+                ? new[] { $"WAL 重放时跳过 {growthSkipped} 条成长观察/合并（无法在本进程内校验本会话回复原文）" }
+                : Array.Empty<string>())
+            .ToArray();
         var lines = applied.AppliedDescriptions
             .Concat(mindResult.AppliedLines.Select(line => line.Length > 60 ? line[..60] + "…" : line))
             .ToArray();
         _summaryRecords.MarkApplied(item.SessionId, applied.BatchId,
-            applied.Applied + mindResult.Applied, applied.Skipped + mindResult.Skipped,
+            applied.Applied + mindResult.Applied, applied.Skipped + mindResult.Skipped + growthSkipped,
             warnings, lines, TimeUtil.NowUnix());
         _log.LogInformation("WAL 重放总结：batch={Batch} 成功 {Applied}",
             applied.BatchId, applied.Applied + mindResult.Applied);
@@ -3034,8 +3050,8 @@ public sealed class ChatRuntime : IAsyncDisposable
             .Append(persona.ExtraRules).Append('|')
             .Append(PromptAssembler.RenderStance(persona) ?? string.Empty).Append('|')
             .Append(_config.Raw.Mind.MoodEnabled).Append('|')
-            .Append(_config.Raw.Mind.SelfMemoryEnabled);
-        // 心情与专属记忆的“内容”故意不放进指纹：更新后只给新会话用，不能逼其他活动会话重建。
+            .Append(_config.Raw.Growth.Enabled);
+        // 心情与成长记忆的“内容”故意不放进指纹：更新后只给新会话用，不能逼其他活动会话重建。
         if (_memoryView is not null)
         {
             builder.Append('|').Append(_memoryView.Fingerprint);
@@ -3127,6 +3143,8 @@ public sealed class ChatRuntime : IAsyncDisposable
         public string? SessionStanceText { get; set; }
 
         public MindSettings? SessionMindSettings { get; set; }
+
+        public bool? SessionGrowthEnabled { get; set; }
 
         public string? Fingerprint { get; set; }
 

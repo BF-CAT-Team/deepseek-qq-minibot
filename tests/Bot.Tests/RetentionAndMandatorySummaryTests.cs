@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Bot.Tests;
 
-/// <summary>事件保留类型/归档，以及总结对心情与专属记忆的强制决策。</summary>
+/// <summary>事件保留类型/归档，以及总结对心情的强制决策。</summary>
 public sealed class RetentionAndMandatorySummaryTests
 {
     private static bool IsSummaryAttempt(ChatCompletionRequest request) =>
@@ -148,95 +148,31 @@ public sealed class RetentionAndMandatorySummaryTests
     }
 
     [Fact]
-    public void Self_memory_limit_is_configurable_and_documented_in_instruction()
-    {
-        var template = SummaryParser.BuildTemplate(true, true, 640);
-        Assert.Contains("≤640字", template);
-        Assert.Contains("SELF_KEEP", template);
-        Assert.Contains("个性", template);
-        Assert.Contains("不能覆盖", template);
-        Assert.DoesNotContain("≤300字", template);
-
-        var dir = Path.Combine(AppContext.BaseDirectory, "testdata", "settings-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, "settings.json");
-        try
-        {
-            File.WriteAllText(path, """{"mind":{"selfMemoryLimit":9999}}""");
-            var settings = SettingsStore.Load(path, out _);
-            Assert.Equal(MindSettings.MaxSelfMemoryLimit, settings.Mind.SelfMemoryLimit);
-        }
-        finally
-        {
-            Directory.Delete(dir, recursive: true);
-        }
-    }
-
-    [Fact]
-    public void Mind_store_uses_the_current_self_memory_limit()
-    {
-        var dir = Path.Combine(AppContext.BaseDirectory, "testdata", "mind-limit-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        var start = new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.FromHours(8));
-        try
-        {
-            using var db = new Db(Path.Combine(dir, "mind.db"));
-            db.Initialize();
-            var store = new MindStateStore(db);
-            var longText = new string('记', 520);
-            var accepted = store.Apply(new MindOps(false, null, null, true, true, longText,
-                0, start, "b1", 640));
-            Assert.Equal(1, accepted.Applied);
-            Assert.Equal(longText, store.Read().SelfMemory);
-
-            var rejected = store.Apply(new MindOps(false, null, null, true, true, new string('记', 400),
-                1, start.AddMinutes(1), "b2", 300));
-            Assert.Equal(0, rejected.Applied);
-            Assert.Contains(rejected.Warnings, w => w.Contains("超过 300 字", StringComparison.Ordinal));
-            Assert.Equal(longText, store.Read().SelfMemory);
-
-            var cleared = store.Apply(new MindOps(false, null, null, true, true, string.Empty,
-                1, start.AddMinutes(2), "b3", 300));
-            Assert.Equal(0, cleared.Applied);
-            Assert.Contains(cleared.Warnings, w => w.Contains("不能通过总结清空", StringComparison.Ordinal));
-            Assert.Equal(longText, store.Read().SelfMemory);
-        }
-        finally
-        {
-            Directory.Delete(dir, recursive: true);
-        }
-    }
-
-    [Fact]
-    public void Mandatory_state_decisions_accept_self_keep_and_report_missing_or_duplicates()
+    public void Mandatory_mood_decision_reports_missing_or_duplicates_and_ignores_old_self_lines()
     {
         var keep = SummaryParser.Parse("MOOD|普通|1\nSELF_KEEP");
-        Assert.DoesNotContain(keep.Ops, op => op.Kind == SummaryOpKind.SelfMemory);
-        Assert.Contains(keep.Ops, op => op.Kind == SummaryOpKind.SelfKeep);
-        Assert.Empty(SummaryParser.StateDecisionProblems(keep, true, true));
+        Assert.Empty(keep.GrowthObservations);
+        Assert.Contains(keep.Warnings, w => w.Contains("旧专属记忆行已移除", StringComparison.Ordinal));
+        Assert.Empty(SummaryParser.StateDecisionProblems(keep, true));
 
         var missing = SummaryParser.Parse("SELF_KEEP");
-        Assert.Contains(SummaryParser.StateDecisionProblems(missing, true, true),
+        Assert.Contains(SummaryParser.StateDecisionProblems(missing, true),
             p => p.Contains("MOOD", StringComparison.Ordinal));
 
         var clear = SummaryParser.Parse("MOOD|普通|1\nSELF|");
-        Assert.DoesNotContain(clear.Ops, op => op.Kind == SummaryOpKind.SelfMemory);
         Assert.Equal(1, clear.RejectedLines);
-        Assert.Contains(SummaryParser.StateDecisionProblems(clear, true, true),
-            p => p.Contains("SELF", StringComparison.Ordinal));
+        Assert.Empty(SummaryParser.StateDecisionProblems(clear, true));
 
         var duplicate = SummaryParser.Parse("MOOD|普通|1\nMOOD|开心|2\nSELF_KEEP\nSELF|另一个");
-        var problems = SummaryParser.StateDecisionProblems(duplicate, true, true);
+        var problems = SummaryParser.StateDecisionProblems(duplicate, true);
         Assert.Contains(problems, p => p.Contains("MOOD", StringComparison.Ordinal));
-        Assert.Contains(problems, p => p.Contains("SELF_KEEP", StringComparison.Ordinal));
+        Assert.DoesNotContain(problems, p => p.Contains("SELF", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task Summary_retries_missing_state_and_self_keep_preserves_memory()
+    public async Task Summary_retries_missing_mood_and_old_self_lines_are_ignored()
     {
         await using var h = new Harness();
-        h.Mind.Apply(new MindOps(false, null, null, true, true, "原先的自我记忆",
-            0, h.Clock.UtcNow, "seed"));
         var first = "NEW_EVENT|群友01|昨天|本群|火锅|约了周末吃火锅|trivia";
         h.Model.Reply = request =>
         {
@@ -246,7 +182,7 @@ public sealed class RetentionAndMandatorySummaryTests
             }
 
             return request.Messages[^1].Content.Contains("格式或必填项不合格", StringComparison.Ordinal)
-                ? "MOOD|开心|2\nSELF_KEEP\n" + first
+                ? "MOOD|开心|2\n" + first
                 : first;
         };
 
@@ -256,8 +192,6 @@ public sealed class RetentionAndMandatorySummaryTests
 
         Assert.Contains(h.Model.Requests, r => r.Messages[^1].Content.Contains("缺少必填的 MOOD", StringComparison.Ordinal));
         Assert.Equal("开心", h.Mind.Snapshot(h.Clock.UtcNow).Mood);
-        Assert.Equal("原先的自我记忆", h.Mind.Snapshot(h.Clock.UtcNow).SelfMemory);
-        Assert.Equal(1, h.Mind.Snapshot(h.Clock.UtcNow).SelfRevision);
         var stored = h.Events.LoadAll().Single();
         Assert.Equal(EventKinds.Trivia, stored.EventKind);
 
@@ -283,7 +217,6 @@ public sealed class RetentionAndMandatorySummaryTests
         Assert.Equal(EventKinds.Trivia, stored.EventKind);
         var snapshot = h.Mind.Snapshot(h.Clock.UtcNow);
         Assert.Equal("普通", snapshot.Mood);
-        Assert.Equal(string.Empty, snapshot.SelfMemory);
 
         var inspector = new SessionInspector(h.Db, h.Sessions, h.Logs, h.Estimator);
         var summary = inspector.Get(sessionId)!.Summary!;
@@ -292,30 +225,4 @@ public sealed class RetentionAndMandatorySummaryTests
         Assert.Equal(1, summary.Applied);
     }
 
-    [Fact]
-    public async Task Summary_cannot_clear_self_memory_even_if_model_outputs_empty_self()
-    {
-        await using var h = new Harness();
-        h.Mind.Apply(new MindOps(false, null, null, true, true, "这段记忆不能被误删",
-            0, h.Clock.UtcNow, "seed"));
-        h.Model.Reply = request =>
-        {
-            if (!IsSummaryAttempt(request))
-            {
-                return "好。";
-            }
-
-            return request.Messages[^1].Content.Contains("格式或必填项不合格", StringComparison.Ordinal)
-                ? "MOOD|普通|1\nSELF_KEEP"
-                : "MOOD|普通|1\nSELF|";
-        };
-
-        await h.TurnAsync("随便聊聊");
-        await h.Runtime.ForceRotateAsync(Harness.ChatId);
-
-        Assert.Contains(h.Model.Requests, r => r.Messages[^1].Content.Contains("SELF_KEEP", StringComparison.Ordinal));
-        var snapshot = h.Mind.Snapshot(h.Clock.UtcNow);
-        Assert.Equal("这段记忆不能被误删", snapshot.SelfMemory);
-        Assert.Equal(1, snapshot.SelfRevision);
-    }
 }

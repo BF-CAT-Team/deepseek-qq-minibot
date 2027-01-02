@@ -174,7 +174,8 @@ public sealed class PromptTests
         Assert.Contains("<上轮摘要>", system);
         Assert.Contains("【此刻】", system);
         Assert.Contains("心情：<当前心情>", system);
-        Assert.Contains("【专属记忆】", system);
+        Assert.Contains("【成长】", system);
+        Assert.Contains(GrowthPrompt.Note, system);
 
         var tail = framework.ColdStart[1].Content;
         Assert.Contains("【当前】<时间>", tail);
@@ -183,10 +184,12 @@ public sealed class PromptTests
 
         Assert.Equal("system", framework.Summary[0].Role);
         Assert.Equal("user", framework.Summary[^1].Role);
-        Assert.Equal(
-            SummaryParser.BuildInstruction(true, true,
-                new MindSnapshot("<当前心情>", 0, null, "<首次总结后生成>", null, 0)),
-            framework.Summary[^1].Content);
+        var summaryInstruction = framework.Summary[^1].Content;
+        Assert.Contains("MOOD|", summaryInstruction);
+        Assert.Contains("GROW|", summaryInstruction);
+        Assert.Contains("GROW_NEW|", summaryInstruction);
+        Assert.DoesNotContain("SELF|", summaryInstruction);
+        Assert.DoesNotContain("专属记忆", summaryInstruction);
     }
 
     [Fact]

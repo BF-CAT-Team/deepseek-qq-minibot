@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Bot.Core;
 using Bot.Core.Abstractions;
 using Bot.Core.Config;
 using Bot.Core.Domain;
@@ -70,6 +71,12 @@ public sealed class WebServer : IAsyncDisposable
         app.MapGet("/api/mind", () => Results.Json(BuildMind(), Json));
         app.MapPost("/api/mind/settings", SaveMindSettings);
         app.MapPost("/api/mind/clear", ClearMind);
+        app.MapGet("/api/growth", () => Results.Json(BuildGrowth(), Json));
+        app.MapPost("/api/growth/settings", SaveGrowthSettings);
+        app.MapPost("/api/growth/pin", SetGrowthPinned);
+        app.MapPost("/api/growth/edit", EditGrowthTrait);
+        app.MapPost("/api/growth/retire", RetireGrowthTrait);
+        app.MapPost("/api/growth/clear", ClearGrowth);
         app.MapPost("/api/test", TestConnection);
         app.MapPost("/api/test/snowluma", TestSnowLuma);
         app.MapGet("/api/persons", (int? page, int? pageSize) => Results.Json(ListPersons(page, pageSize), Json));
@@ -461,7 +468,7 @@ public sealed class WebServer : IAsyncDisposable
         }
     }
 
-    // ------------------------------------------------------------------ 全局心情 / 专属记忆
+    // ------------------------------------------------------------------ 全局心情 / 成长记忆
 
     private object BuildMind()
     {
@@ -471,15 +478,11 @@ public sealed class WebServer : IAsyncDisposable
         return new
         {
             moodEnabled = enabled.MoodEnabled,
-            selfMemoryEnabled = enabled.SelfMemoryEnabled,
             mood = snapshot.Mood,
             moodStrength = Math.Round(snapshot.MoodStrength, 2),
             intensity = snapshot.Mood == MoodCatalog.Normal ? string.Empty : MoodCatalog.IntensityLabel(snapshot.MoodStrength),
             moodGuidance = MoodCatalog.Get(snapshot.Mood).Guidance,
             moodAt = snapshot.MoodAt,
-            selfMemory = snapshot.SelfMemory,
-            selfMemoryUpdatedAt = snapshot.SelfMemoryUpdatedAt,
-            selfMemoryLimit = enabled.EffectiveSelfMemoryLimit,
             moodHalfLifeHours = MindStateStore.MoodHalfLifeHours,
             moodChoices = MoodCatalog.Names,
         };
@@ -497,21 +500,10 @@ public sealed class WebServer : IAsyncDisposable
 
             var current = _host.Settings.Mind;
             var moodEnabled = body["moodEnabled"]?.GetValue<bool>() ?? current.MoodEnabled;
-            var selfEnabled = body["selfMemoryEnabled"]?.GetValue<bool>() ?? current.SelfMemoryEnabled;
-            var selfLimit = body["selfMemoryLimit"]?.GetValue<int>() ?? current.SelfMemoryLimit;
-            if (selfLimit < MindSettings.MinSelfMemoryLimit || selfLimit > MindSettings.MaxSelfMemoryLimit)
-            {
-                return Results.BadRequest(new
-                {
-                    error = $"专属记忆上限必须在 {MindSettings.MinSelfMemoryLimit}–{MindSettings.MaxSelfMemoryLimit} 字之间",
-                });
-            }
 
             _host.RebuildSettings(settings =>
             {
                 settings.Mind.MoodEnabled = moodEnabled;
-                settings.Mind.SelfMemoryEnabled = selfEnabled;
-                settings.Mind.SelfMemoryLimit = selfLimit;
             });
 
             return Results.Json(new
@@ -533,23 +525,219 @@ public sealed class WebServer : IAsyncDisposable
         {
             var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
             var target = (body?["target"]?.GetValue<string>() ?? string.Empty).Trim().ToLowerInvariant();
-            if (target is not ("mood" or "self" or "all"))
+            if (target != "mood")
             {
-                return Results.BadRequest(new { error = "target 只能是 mood / self / all" });
+                return Results.BadRequest(new { error = "target 只能是 mood" });
             }
 
             var now = DateTimeOffset.UtcNow;
-            if (target is "mood" or "all")
-            {
-                _host.Mind.ClearMood(now);
-            }
-
-            if (target is "self" or "all")
-            {
-                _host.Mind.ClearSelfMemory(now);
-            }
+            _host.Mind.ClearMood(now);
 
             return Results.Json(new { ok = true, mind = BuildMind() }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private object BuildGrowth()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var settings = _host.Settings.Growth;
+        _host.Growth.ApplyDecay(now, settings);
+        var traits = _host.Growth.ListTraits(includeRetired: true);
+        var stable = traits.Where(t => t.Status == GrowthStatuses.Stable).ToList();
+        return new
+        {
+            enabled = settings.Enabled,
+            direction = settings.Direction,
+            emergingSessions = settings.EmergingSessions,
+            stableSessions = settings.StableSessions,
+            maxActiveTraits = settings.MaxActiveTraits,
+            maxStableTraits = settings.MaxStableTraits,
+            maxStableChars = settings.MaxStableChars,
+            stableDecayDays = settings.StableDecayDays,
+            activeDecayDays = settings.ActiveDecayDays,
+            maxObservationsPerSummary = settings.MaxObservationsPerSummary,
+            maxTextChars = settings.MaxTextChars,
+            maxQuoteChars = settings.MaxQuoteChars,
+            stableCount = stable.Count,
+            stableChars = stable.Sum(t => t.Text.Trim().Length),
+            traits = traits.Select(t => new
+            {
+                id = t.TraitId,
+                category = t.Category,
+                categoryLabel = GrowthCategories.Label(t.Category),
+                text = t.Text,
+                status = t.Status,
+                statusLabel = GrowthStatuses.Label(t.Status),
+                distinctSessions = t.DistinctSessions,
+                evidenceCount = t.EvidenceCount,
+                firstSeenAt = TimeUtil.FromUnix(t.FirstSeenAt),
+                lastSeenAt = TimeUtil.FromUnix(t.LastSeenAt),
+                lastReinforcedAt = TimeUtil.FromUnix(t.LastReinforcedAt),
+                pinned = t.Pinned,
+                retiredAt = t.RetiredAt is null ? (DateTimeOffset?)null : TimeUtil.FromUnix(t.RetiredAt.Value),
+                evidence = _host.Growth.ListEvidence(t.TraitId).Select(e => new
+                {
+                    quote = e.Quote,
+                    at = TimeUtil.FromUnix(e.CreatedAt),
+                }).ToArray(),
+            }).ToArray(),
+            history = _host.Growth.ListHistory(100).Select(h => new
+            {
+                id = h.HistoryId,
+                traitId = h.TraitId,
+                action = h.Action,
+                actionLabel = GrowthActionLabel(h.Action),
+                before = h.Before,
+                after = h.After,
+                source = h.Source,
+                at = TimeUtil.FromUnix(h.CreatedAt),
+            }).ToArray(),
+        };
+    }
+
+    private static string GrowthActionLabel(string action) => action switch
+    {
+        "create" => "新建",
+        "promote" => "晋级",
+        "demote" => "降级",
+        "decay" => "消退",
+        "retire" => "归档",
+        "edit" => "修改",
+        "pin" => "钉选",
+        "unpin" => "取消钉选",
+        "merge" => "合并",
+        "merged_into" => "并入",
+        _ => action,
+    };
+
+    private async Task<IResult> SaveGrowthSettings(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            if (body is null)
+            {
+                return Results.BadRequest(new { error = "请求体为空" });
+            }
+
+            var current = _host.Settings.Growth;
+            var proposed = new GrowthSettings
+            {
+                Enabled = body["enabled"]?.GetValue<bool>() ?? current.Enabled,
+                Direction = (body["direction"]?.GetValue<string>() ?? current.Direction ?? string.Empty).Trim(),
+                EmergingSessions = body["emergingSessions"]?.GetValue<int>() ?? current.EmergingSessions,
+                StableSessions = body["stableSessions"]?.GetValue<int>() ?? current.StableSessions,
+                MaxActiveTraits = body["maxActiveTraits"]?.GetValue<int>() ?? current.MaxActiveTraits,
+                MaxStableTraits = body["maxStableTraits"]?.GetValue<int>() ?? current.MaxStableTraits,
+                MaxStableChars = body["maxStableChars"]?.GetValue<int>() ?? current.MaxStableChars,
+                StableDecayDays = body["stableDecayDays"]?.GetValue<int>() ?? current.StableDecayDays,
+                ActiveDecayDays = body["activeDecayDays"]?.GetValue<int>() ?? current.ActiveDecayDays,
+                MaxObservationsPerSummary = body["maxObservationsPerSummary"]?.GetValue<int>() ?? current.MaxObservationsPerSummary,
+                MaxTextChars = body["maxTextChars"]?.GetValue<int>() ?? current.MaxTextChars,
+                MaxQuoteChars = body["maxQuoteChars"]?.GetValue<int>() ?? current.MaxQuoteChars,
+            };
+            if (proposed.Validate() is { } error)
+            {
+                return Results.BadRequest(new { error });
+            }
+
+            _host.RebuildSettings(settings =>
+            {
+                settings.Growth.Enabled = proposed.Enabled;
+                settings.Growth.Direction = proposed.Direction;
+                settings.Growth.EmergingSessions = proposed.EmergingSessions;
+                settings.Growth.StableSessions = proposed.StableSessions;
+                settings.Growth.MaxActiveTraits = proposed.MaxActiveTraits;
+                settings.Growth.MaxStableTraits = proposed.MaxStableTraits;
+                settings.Growth.MaxStableChars = proposed.MaxStableChars;
+                settings.Growth.StableDecayDays = proposed.StableDecayDays;
+                settings.Growth.ActiveDecayDays = proposed.ActiveDecayDays;
+                settings.Growth.MaxObservationsPerSummary = proposed.MaxObservationsPerSummary;
+                settings.Growth.MaxTextChars = proposed.MaxTextChars;
+                settings.Growth.MaxQuoteChars = proposed.MaxQuoteChars;
+            });
+            return Results.Json(new
+            {
+                ok = true,
+                growth = BuildGrowth(),
+                warnings = _host.Config.Warnings,
+            }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private async Task<IResult> SetGrowthPinned(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            var id = body?["id"]?.GetValue<int>() ?? 0;
+            var pinned = body?["pinned"]?.GetValue<bool>() ?? false;
+            if (id <= 0 || !_host.Growth.SetPinned(id, pinned, DateTimeOffset.UtcNow))
+            {
+                return Results.BadRequest(new { error = "找不到该成长条目" });
+            }
+
+            return Results.Json(new { ok = true, growth = BuildGrowth() }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private async Task<IResult> EditGrowthTrait(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            var id = body?["id"]?.GetValue<int>() ?? 0;
+            var text = body?["text"]?.GetValue<string>() ?? string.Empty;
+            if (id <= 0 || !_host.Growth.UpdateText(id, text, DateTimeOffset.UtcNow, _host.Settings.Growth))
+            {
+                return Results.BadRequest(new { error = "修改失败：条目不存在、已归档或描述不合法（2–40 字）" });
+            }
+
+            return Results.Json(new { ok = true, growth = BuildGrowth() }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private async Task<IResult> RetireGrowthTrait(HttpRequest request)
+    {
+        try
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonObject>(request.Body, Json).ConfigureAwait(false);
+            var id = body?["id"]?.GetValue<int>() ?? 0;
+            if (id <= 0 || !_host.Growth.Retire(id, DateTimeOffset.UtcNow))
+            {
+                return Results.BadRequest(new { error = "找不到该成长条目或已归档" });
+            }
+
+            return Results.Json(new { ok = true, growth = BuildGrowth() }, Json);
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private IResult ClearGrowth()
+    {
+        try
+        {
+            _host.Growth.ClearAll();
+            return Results.Json(new { ok = true, growth = BuildGrowth() }, Json);
         }
         catch (Exception ex)
         {

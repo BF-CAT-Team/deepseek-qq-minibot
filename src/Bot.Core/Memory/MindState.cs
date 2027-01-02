@@ -50,27 +50,19 @@ public static class MoodCatalog
 public sealed record MindStateRow(
     string Mood,
     double MoodStrength,
-    DateTimeOffset? MoodAt,
-    string SelfMemory,
-    DateTimeOffset? SelfMemoryUpdatedAt,
-    long SelfRevision);
+    DateTimeOffset? MoodAt);
 
-/// <summary>某个时刻实际生效的快照；心情已经按时间衰减。</summary>
+/// <summary>某个时刻实际生效的心情快照；心情已经按时间衰减。</summary>
 public sealed record MindSnapshot(
     string Mood,
     double MoodStrength,
-    DateTimeOffset? MoodAt,
-    string SelfMemory,
-    DateTimeOffset? SelfMemoryUpdatedAt,
-    long SelfRevision);
+    DateTimeOffset? MoodAt);
 
 public sealed record PromptMindContext(
     bool MoodEnabled,
     string? Mood,
     string? Intensity,
-    string? Guidance,
-    bool SelfMemoryEnabled,
-    string? SelfMemory);
+    string? Guidance);
 
 public static class MindPrompt
 {
@@ -80,30 +72,21 @@ public static class MindPrompt
         settings.MoodEnabled && snapshot.Mood != MoodCatalog.Normal
             ? MoodCatalog.IntensityLabel(snapshot.MoodStrength)
             : null,
-        settings.MoodEnabled ? MoodCatalog.Get(snapshot.Mood).Guidance : null,
-        settings.SelfMemoryEnabled,
-        settings.SelfMemoryEnabled ? snapshot.SelfMemory : null);
+        settings.MoodEnabled ? MoodCatalog.Get(snapshot.Mood).Guidance : null);
 
     public static PromptMindContext Preview(MindSettings settings) => new(
         settings.MoodEnabled,
         settings.MoodEnabled ? "<当前心情>" : null,
         settings.MoodEnabled ? "<强度>" : null,
-        settings.MoodEnabled ? "<仅影响语气与接话意愿>" : null,
-        settings.SelfMemoryEnabled,
-        settings.SelfMemoryEnabled ? "<首次总结后生成>" : null);
+        settings.MoodEnabled ? "<仅影响语气与接话意愿>" : null);
 }
 
 public sealed record MindOps(
     bool MoodEnabled,
     string? Mood,
     int? MoodStrength,
-    bool SelfMemoryEnabled,
-    bool HasSelfMemory,
-    string? SelfMemory,
-    long BaseSelfRevision,
     DateTimeOffset ObservedAt,
-    string BatchId,
-    int SelfMemoryLimit = MindSettings.DefaultSelfMemoryLimit);
+    string BatchId);
 
 public sealed record MindApplyResult(
     int Applied,
@@ -112,12 +95,11 @@ public sealed record MindApplyResult(
     IReadOnlyList<string> AppliedLines);
 
 /// <summary>
-/// 全局共享的心情与专属记忆。这里是一份独立的状态库（不按 chat_id 分区）；
+/// 全局共享的心情。这里是一份独立的状态库（不按 chat_id 分区）；
 /// 已被会话冻结的快照不会因为这里更新而改变，只有之后的会话重新读取。
 /// </summary>
 public sealed class MindStateStore
 {
-    public const int SelfMemoryLimit = MindSettings.DefaultSelfMemoryLimit;
     public const double MoodHalfLifeHours = 3.0;
     public const double MoodMinimumStrength = 0.5;
 
@@ -134,9 +116,6 @@ public sealed class MindStateStore
               mood              TEXT NOT NULL DEFAULT '普通',
               mood_strength     REAL NOT NULL DEFAULT 0,
               mood_at           INTEGER,
-              self_memory       TEXT NOT NULL DEFAULT '',
-              self_updated_at   INTEGER,
-              self_revision     INTEGER NOT NULL DEFAULT 0,
               updated_at        INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS mind_history (
@@ -150,6 +129,36 @@ public sealed class MindStateStore
             );
             INSERT OR IGNORE INTO mind_state(id, updated_at) VALUES(1, 0);
             """);
+        MigrateLegacySelfMemory();
+    }
+
+    /// <summary>旧版专属记忆已彻底移除：删掉遗留列和对应历史，保留心情状态与心情历史。</summary>
+    private void MigrateLegacySelfMemory()
+    {
+        var migrated = false;
+        foreach (var column in new[] { "self_memory", "self_updated_at", "self_revision" })
+        {
+            if (!_db.HasColumn("mind_state", column))
+            {
+                continue;
+            }
+
+            _db.Exec($"ALTER TABLE mind_state DROP COLUMN {column}");
+            migrated = true;
+        }
+
+        var removedHistory = _db.Exec("DELETE FROM mind_history WHERE kind='self_memory'");
+        if (migrated || removedHistory > 0)
+        {
+            try
+            {
+                _db.Exec("VACUUM");
+            }
+            catch
+            {
+                // VACUUM 只影响磁盘空间回收；逻辑删除已经完成，失败不应阻止启动。
+            }
+        }
     }
 
     public MindStateRow Read()
@@ -164,25 +173,22 @@ public sealed class MindStateStore
     {
         var row = _db.QueryOne(
             """
-            SELECT mood, mood_strength, mood_at, self_memory, self_updated_at, self_revision
+            SELECT mood, mood_strength, mood_at
             FROM mind_state WHERE id=1
             """,
             reader => new MindStateRow(
                 reader.GetString(0),
                 reader.GetDouble(1),
-                reader.IsDBNull(2) ? null : TimeUtil.FromUnix(reader.GetInt64(2)),
-                reader.GetString(3),
-                reader.IsDBNull(4) ? null : TimeUtil.FromUnix(reader.GetInt64(4)),
-                reader.GetInt64(5)));
-        return row ?? new MindStateRow(MoodCatalog.Normal, 0, null, string.Empty, null, 0);
+                reader.IsDBNull(2) ? null : TimeUtil.FromUnix(reader.GetInt64(2))));
+        return row ?? new MindStateRow(MoodCatalog.Normal, 0, null);
     }
 
-    /// <summary>计算此刻生效的心情（按半衰期衰减），并返回当前专属记忆。</summary>
+    /// <summary>计算此刻生效的心情。</summary>
     public MindSnapshot Snapshot(DateTimeOffset now)
     {
         var row = Read();
         var (mood, strength) = EffectiveMood(row, now);
-        return new MindSnapshot(mood, strength, row.MoodAt, row.SelfMemory, row.SelfMemoryUpdatedAt, row.SelfRevision);
+        return new MindSnapshot(mood, strength, row.MoodAt);
     }
 
     public static (string Mood, double Strength) EffectiveMood(MindStateRow row, DateTimeOffset now)
@@ -224,9 +230,6 @@ public sealed class MindStateStore
             var mood = current.Mood;
             var strength = current.MoodStrength;
             var moodAt = current.MoodAt;
-            var self = current.SelfMemory;
-            var selfRevision = current.SelfRevision;
-            var selfUpdatedAt = current.SelfMemoryUpdatedAt;
             var changed = false;
 
             if (ops.MoodEnabled && !string.IsNullOrWhiteSpace(ops.Mood))
@@ -261,67 +264,17 @@ public sealed class MindStateStore
                 }
             }
 
-            if (ops.SelfMemoryEnabled && ops.HasSelfMemory)
-            {
-                var incoming = (ops.SelfMemory ?? string.Empty).Trim();
-                var limit = MindSettings.NormalizeSelfMemoryLimit(ops.SelfMemoryLimit);
-                if (incoming.Length == 0)
-                {
-                    skipped++;
-                    warnings.Add("专属记忆不能通过总结清空；保持原样请输出 SELF_KEEP");
-                }
-                else if (ops.BaseSelfRevision != current.SelfRevision)
-                {
-                    skipped++;
-                    warnings.Add("专属记忆已被另一个会话更新，本次基于旧版本的改写已跳过");
-                }
-                else if (incoming.Length > limit)
-                {
-                    skipped++;
-                    warnings.Add($"专属记忆超过 {limit} 字，保留旧版");
-                }
-                else if (incoming.Contains("<<<MEM", StringComparison.Ordinal)
-                         || incoming.Contains("MEM>>>", StringComparison.Ordinal))
-                {
-                    skipped++;
-                    warnings.Add("专属记忆被滤掉：含保留边界");
-                }
-                else if (MemoryGuard.Inspect(incoming, GuardKind.SelfMemory) is { Ok: false } guard)
-                {
-                    skipped++;
-                    warnings.Add("专属记忆被滤掉：" + guard.Reason);
-                }
-                else if (string.Equals(incoming, current.SelfMemory, StringComparison.Ordinal))
-                {
-                    skipped++;
-                }
-                else
-                {
-                    self = incoming;
-                    selfRevision = current.SelfRevision + 1;
-                    selfUpdatedAt = ops.ObservedAt;
-                    changed = true;
-                    applied++;
-                    lines.Add($"SELF|{incoming}");
-                    AppendHistoryLocked(ops.BatchId, "self_memory", current.SelfMemory, incoming, ops.ObservedAt);
-                }
-            }
-
             if (changed)
             {
                 _db.Exec(
                     """
                     UPDATE mind_state
-                    SET mood=@mood, mood_strength=@strength, mood_at=@moodAt,
-                        self_memory=@self, self_updated_at=@selfAt, self_revision=@rev, updated_at=@now
+                    SET mood=@mood, mood_strength=@strength, mood_at=@moodAt, updated_at=@now
                     WHERE id=1
                     """,
                     ("@mood", mood),
                     ("@strength", strength),
                     ("@moodAt", moodAt is null ? null : TimeUtil.Unix(moodAt.Value)),
-                    ("@self", self),
-                    ("@selfAt", selfUpdatedAt is null ? null : TimeUtil.Unix(selfUpdatedAt.Value)),
-                    ("@rev", selfRevision),
                     ("@now", TimeUtil.Unix(ops.ObservedAt)));
             }
 
@@ -342,19 +295,6 @@ public sealed class MindStateStore
             AppendHistoryLocked("manual", "mood",
                 $"{current.Mood}|{current.MoodStrength.ToString("0.#", CultureInfo.InvariantCulture)}",
                 MoodCatalog.Normal + "|0", now, "manual");
-        }
-    }
-
-    public void ClearSelfMemory(DateTimeOffset now)
-    {
-        lock (_gate)
-        {
-            var current = ReadLocked();
-            _db.Exec(
-                "UPDATE mind_state SET self_memory='', self_updated_at=@at, self_revision=self_revision+1, updated_at=@now WHERE id=1",
-                ("@at", TimeUtil.Unix(now)),
-                ("@now", TimeUtil.Unix(now)));
-            AppendHistoryLocked("manual", "self_memory", current.SelfMemory, string.Empty, now, "manual");
         }
     }
 

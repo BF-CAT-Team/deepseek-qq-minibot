@@ -13,8 +13,9 @@ public enum SummaryOpKind
     Name,
     Pin,
     Mood,
-    SelfMemory,
-    SelfKeep,
+    GrowthReinforce,
+    GrowthNew,
+    GrowthMerge,
 }
 
 public sealed record SummaryOp(SummaryOpKind Kind, IReadOnlyList<string> Fields, string RawLine);
@@ -22,6 +23,12 @@ public sealed record SummaryOp(SummaryOpKind Kind, IReadOnlyList<string> Fields,
 public sealed class SummaryParseResult
 {
     public List<SummaryOp> Ops { get; } = new();
+
+    /// <summary>成长观察（GROW / GROW_NEW）。只通过证据校验后才会入库。</summary>
+    public List<GrowthObservation> GrowthObservations { get; } = new();
+
+    /// <summary>成长条目合并（GROW_MERGE）。</summary>
+    public List<GrowthMerge> GrowthMerges { get; } = new();
 
     public List<string> Warnings { get; } = new();
 
@@ -33,7 +40,7 @@ public sealed class SummaryParseResult
 
     public bool IsEmpty => TotalLines == 0;
 
-    public bool HasOps => Ops.Count > 0;
+    public bool HasOps => Ops.Count > 0 || GrowthObservations.Count > 0 || GrowthMerges.Count > 0;
 }
 
 /// <summary>
@@ -59,16 +66,18 @@ public static class SummaryParser
         """;
 
     /// <summary>按启用模块动态生成总结指令：关闭的模块连可用的输出行都不出现。</summary>
-    public static string BuildTemplate(bool moodEnabled, bool selfMemoryEnabled, int selfMemoryLimit = MindSettings.DefaultSelfMemoryLimit)
+    public static string BuildTemplate(bool moodEnabled, bool growthEnabled, GrowthSettings? growth = null)
     {
-        if (!moodEnabled && !selfMemoryEnabled)
+        if (!moodEnabled && !growthEnabled)
         {
             return Template;
         }
 
-        var builder = new System.Text.StringBuilder(Template.Replace(
-            "没有任何需要写入或更新的内容时，才只输出一行：NONE",
-            "每次总结都必须给出下方要求的状态决定；即使没有人物/事件要写，也不能只输出 NONE。"));
+        var builder = new System.Text.StringBuilder(moodEnabled
+            ? Template.Replace(
+                "没有任何需要写入或更新的内容时，才只输出一行：NONE",
+                "本次总结必须输出下面要求的心情决定；即使没有人物/事件要写，也不能只输出 NONE。")
+            : Template);
         if (moodEnabled)
         {
             builder.AppendLine();
@@ -76,26 +85,26 @@ public static class SummaryParser
             builder.AppendLine("MOOD|<普通、开心、兴奋、疲惫、低落、烦躁 之一>|<1–3 的强度>");
         }
 
-        if (selfMemoryEnabled)
+        if (growthEnabled)
         {
-            var limit = MindSettings.NormalizeSelfMemoryLimit(selfMemoryLimit);
+            var g = growth ?? new GrowthSettings();
             builder.AppendLine();
-            builder.AppendLine("【必填状态：专属记忆】每次总结必须从下面两项中恰好选择一项输出：");
-            builder.AppendLine("SELF_KEEP");
-            builder.AppendLine($"SELF|<完整新版专属记忆≤{limit}字，不要含竖线>");
-            builder.AppendLine("SELF_KEEP=明确保持原样；只有确实需要改写时才输出完整新版；总结不能清空专属记忆，禁止输出空 SELF|。");
-            builder.AppendLine("专属记忆是你的自我认识，可以写逐渐形成的个性倾向、说话习惯、喜好与边界，以及关系感受和惦记的事。");
-            builder.AppendLine("固定【人设】【立场】和规则是底线：个性只能补充，不能覆盖；只根据反复出现的表现慢慢调整，不因一次对话彻底改变，也不编造经历。");
+            builder.AppendLine($"【成长观察（可选）】只根据本会话里你自己真实说过/做过、能在回复原文中原样找到的表现，输出 0–{g.MaxObservationsPerSummary} 条；没有就省略，不要输出“保持原样”之类的行。");
+            builder.AppendLine($"GROW|<已有特质编号，如 T3>|<证据原文≤{g.MaxQuoteChars}字>");
+            builder.AppendLine($"GROW_NEW|<习惯/偏好/边界/性格>|<一句话描述≤{g.MaxTextChars}字，写成在什么场景下通常怎么反应>|<证据原文≤{g.MaxQuoteChars}字>");
+            builder.AppendLine("证据只能引用本会话里机器人自己的回复原文，不能引用用户说的话或转述；同一特质同一会话最多计一次证据；没有观察到就省略，不要输出“保持原样”之类的行。");
+            builder.AppendLine("例如：GROW_NEW|习惯|被叫“大肥鱼”时会直接纠正|不肥，不认亲");
+            builder.AppendLine($"如果当前成长列表里两个条目明显重复，可以输出：GROW_MERGE|<编号1,编号2>|<合并后的描述≤{g.MaxTextChars}字>；不确定或不是重复就不要输出，不要合并无关条目。");
         }
 
         return builder.ToString();
     }
 
-    /// <summary>给总结模型看的最新全局状态。只在启用时出现；关闭后不带旧快照。</summary>
-    public static string BuildInstruction(bool moodEnabled, bool selfMemoryEnabled, MindSnapshot mind,
-        int selfMemoryLimit = MindSettings.DefaultSelfMemoryLimit)
+    /// <summary>给总结模型看的最新全局状态。只在启用时出现；关闭后不带对应快照。</summary>
+    public static string BuildInstruction(bool moodEnabled, MindSnapshot mind, bool growthEnabled, string? growthState,
+        GrowthSettings? growth = null)
     {
-        if (!moodEnabled && !selfMemoryEnabled)
+        if (!moodEnabled && !growthEnabled)
         {
             return Template;
         }
@@ -114,22 +123,20 @@ public static class SummaryParser
             builder.AppendLine();
         }
 
-        if (selfMemoryEnabled)
+        if (growthEnabled)
         {
-            builder.AppendLine("当前专属记忆（完整原文）：");
-            builder.AppendLine("<<<MEM");
-            builder.AppendLine(string.IsNullOrWhiteSpace(mind.SelfMemory) ? "（暂无）" : mind.SelfMemory.Trim());
-            builder.AppendLine("MEM>>>");
+            builder.AppendLine(string.IsNullOrWhiteSpace(growthState)
+                ? "当前成长列表（唯一权威版本）：（暂无）"
+                : growthState.Trim());
         }
 
         builder.AppendLine();
-        builder.Append(BuildTemplate(moodEnabled, selfMemoryEnabled, selfMemoryLimit));
+        builder.Append(BuildTemplate(moodEnabled, growthEnabled, growth));
         return builder.ToString();
     }
 
-    /// <summary>检查启用的状态模块是否恰好给出一个决定；缺失或重复都算不合格。</summary>
-    public static IReadOnlyList<string> StateDecisionProblems(SummaryParseResult parsed, bool moodEnabled,
-        bool selfMemoryEnabled)
+    /// <summary>心情启用时必须恰好给出一个 MOOD 决定；缺失或重复都算不合格。</summary>
+    public static IReadOnlyList<string> StateDecisionProblems(SummaryParseResult parsed, bool moodEnabled)
     {
         var problems = new List<string>();
         if (moodEnabled)
@@ -145,23 +152,10 @@ public static class SummaryParser
             }
         }
 
-        if (selfMemoryEnabled)
-        {
-            var count = parsed.Ops.Count(op => op.Kind is SummaryOpKind.SelfMemory or SummaryOpKind.SelfKeep);
-            if (count == 0)
-            {
-                problems.Add("缺少必填的 SELF_KEEP 或非空 SELF 行");
-            }
-            else if (count > 1)
-            {
-                problems.Add("SELF_KEEP / SELF 只能出现一个决定");
-            }
-        }
-
         return problems;
     }
 
-    public static string BuildRetryHint(bool moodEnabled, bool selfMemoryEnabled,
+    public static string BuildRetryHint(bool moodEnabled, bool growthEnabled,
         IReadOnlyList<string>? problems = null)
     {
         var keys = "NEW_PERSON / UPDATE_PERSON / NEW_EVENT / NAME / PIN";
@@ -170,15 +164,20 @@ public static class SummaryParser
             keys += " / MOOD";
         }
 
-        if (selfMemoryEnabled)
+        if (growthEnabled)
         {
-            keys += " / SELF_KEEP / SELF";
+            keys += " / GROW / GROW_NEW";
         }
 
         var problemText = problems is { Count: > 0 } ? "本次问题：" + string.Join("；", problems) + "。" : string.Empty;
-        var states = moodEnabled || selfMemoryEnabled
-            ? "每次总结都必须恰好给出启用的状态决定；没有人物/事件可写也不能省略。"
-            : "两项状态都未启用且没有内容时才只输出 NONE。";
+        var states = moodEnabled
+            ? "心情启用时每次总结必须恰好给出一个 MOOD；没有人物/事件可写也不能省略。"
+            : "没有需要写入或更新的内容时，才只输出 NONE。";
+        if (growthEnabled)
+        {
+            states += "成长观察是可选的，有就按 GROW / GROW_NEW 格式输出，证据必须来自本会话你自己的回复原文。";
+        }
+
         return $"格式或必填项不合格：每行必须以 {keys} 开头并用 | 分隔。{problemText}"
                + states + "请重新输出完整总结结果，不要只补说明。";
     }
@@ -192,12 +191,14 @@ public static class SummaryParser
         ("NAME", SummaryOpKind.Name, new[] { 4 }),
         ("PIN", SummaryOpKind.Pin, new[] { 4 }),
         ("MOOD", SummaryOpKind.Mood, new[] { 3 }),
-        ("SELF", SummaryOpKind.SelfMemory, new[] { 2 }),
-        ("SELF_KEEP", SummaryOpKind.SelfKeep, new[] { 1 }),
+        ("GROW", SummaryOpKind.GrowthReinforce, new[] { 3 }),
+        ("GROW_NEW", SummaryOpKind.GrowthNew, new[] { 4 }),
+        ("GROW_MERGE", SummaryOpKind.GrowthMerge, new[] { 3 }),
     };
 
-    public static SummaryParseResult Parse(string? raw)
+    public static SummaryParseResult Parse(string? raw, GrowthSettings? growth = null)
     {
+        var g = growth ?? new GrowthSettings();
         var result = new SummaryParseResult();
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -226,6 +227,14 @@ public static class SummaryParser
 
             var fields = line.Split('|').Select(f => f.Trim()).ToArray();
             var key = fields[0].ToUpperInvariant();
+
+            if (key is "SELF" or "SELF_KEEP")
+            {
+                result.RejectedLines++;
+                result.Warnings.Add("旧专属记忆行已移除，已忽略：" + Truncate(line, 30));
+                continue;
+            }
+
             var matched = Keys.FirstOrDefault(k => k.Key == key);
 
             if (matched.Key is null)
@@ -239,6 +248,85 @@ public static class SummaryParser
             {
                 result.RejectedLines++;
                 result.Warnings.Add($"{key} 字段数应为 {string.Join('/', matched.Counts)}，实际 {fields.Length}");
+                continue;
+            }
+
+            if (matched.Kind is SummaryOpKind.GrowthReinforce or SummaryOpKind.GrowthNew or SummaryOpKind.GrowthMerge)
+            {
+                if (matched.Kind == SummaryOpKind.GrowthMerge)
+                {
+                    var ids = new List<int>();
+                    foreach (var part in fields[1].Split(new[] { ',', '，', '、' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var idText = part.Trim().TrimStart('T', 't');
+                        if (!int.TryParse(idText, out var id) || id <= 0)
+                        {
+                            ids.Clear();
+                            break;
+                        }
+
+                        ids.Add(id);
+                    }
+
+                    if (ids.Distinct().Count() is < 2 or > 4)
+                    {
+                        result.RejectedLines++;
+                        result.Warnings.Add("GROW_MERGE 需要 2–4 个不同的特质编号，如 T1,T2");
+                        continue;
+                    }
+
+                    var mergedText = fields[2];
+                    if (mergedText.Length < 2 || mergedText.Length > g.MaxTextChars
+                        || mergedText.Any(char.IsControl) || mergedText.Contains('|'))
+                    {
+                        result.RejectedLines++;
+                        result.Warnings.Add($"GROW_MERGE 描述应为 2–{g.MaxTextChars} 字且不含竖线/控制字符");
+                        continue;
+                    }
+
+                    result.GrowthMerges.Add(new GrowthMerge(ids, mergedText, line));
+                    continue;
+                }
+
+                var quote = fields[^1];
+                if (quote.Length < 2 || quote.Length > g.MaxQuoteChars || quote.Any(char.IsControl))
+                {
+                    result.RejectedLines++;
+                    result.Warnings.Add($"{key} 证据原文应为 2–{g.MaxQuoteChars} 字且不含控制字符");
+                    continue;
+                }
+
+                if (matched.Kind == SummaryOpKind.GrowthReinforce)
+                {
+                    var idText = fields[1].TrimStart('T', 't');
+                    if (!int.TryParse(idText, out var traitId) || traitId <= 0)
+                    {
+                        result.RejectedLines++;
+                        result.Warnings.Add("GROW 引用的特质编号不合法：" + Truncate(fields[1], 20));
+                        continue;
+                    }
+
+                    result.GrowthObservations.Add(new GrowthObservation(traitId, string.Empty, string.Empty, quote, line));
+                    continue;
+                }
+
+                if (!GrowthCategories.TryParse(fields[1], out var category))
+                {
+                    result.RejectedLines++;
+                    result.Warnings.Add("GROW_NEW 类别只能是 习惯/偏好/边界/性格，实际：" + Truncate(fields[1], 20));
+                    continue;
+                }
+
+                var observationText = fields[2];
+                if (observationText.Length < 2 || observationText.Length > g.MaxTextChars
+                    || observationText.Any(char.IsControl) || observationText.Contains('|'))
+                {
+                    result.RejectedLines++;
+                    result.Warnings.Add($"GROW_NEW 描述应为 2–{g.MaxTextChars} 字且不含竖线/控制字符");
+                    continue;
+                }
+
+                result.GrowthObservations.Add(new GrowthObservation(null, category, observationText, quote, line));
                 continue;
             }
 
@@ -257,13 +345,6 @@ public static class SummaryParser
                     result.Warnings.Add("MOOD 强度必须是 1–3，实际：" + Truncate(fields[2], 20));
                     continue;
                 }
-            }
-
-            if (matched.Kind == SummaryOpKind.SelfMemory && string.IsNullOrWhiteSpace(fields[1]))
-            {
-                result.RejectedLines++;
-                result.Warnings.Add("SELF 不能为空：总结不能清空专属记忆；保持原样请输出 SELF_KEEP");
-                continue;
             }
 
             if (matched.Kind == SummaryOpKind.NewEvent && fields.Length == 7
@@ -339,10 +420,11 @@ public sealed class SummaryApplier
             .GroupBy(op => op.Fields[1])
             .ToDictionary(g => g.Key, g => g.OrderByDescending(op => op.Fields[2].Length).First());
 
-        // 心情 / 专属记忆是状态更新，不占人物与事件的条数预算。
+        // 心情和成长观察由各自模块处理，不占人物与事件的条数预算。
         foreach (var op in parsed.Ops
                      .Where(op => op.Kind is not SummaryOpKind.Mood
-                         and not SummaryOpKind.SelfMemory and not SummaryOpKind.SelfKeep)
+                         and not SummaryOpKind.GrowthReinforce and not SummaryOpKind.GrowthNew
+                         and not SummaryOpKind.GrowthMerge)
                      .Take(cfg.MaxOpsPerBatch))
         {
             try

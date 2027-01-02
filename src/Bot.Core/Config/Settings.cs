@@ -31,8 +31,11 @@ public sealed class AppSettings
 
     public PersonaSettings Persona { get; set; } = new();
 
-    /// <summary>跨群共享的心情 / 专属记忆开关。只控制是否参与提示词与总结，不清除已有状态。</summary>
+    /// <summary>跨群共享的心情开关。只控制是否参与提示词与总结，不清除已有状态。</summary>
     public MindSettings Mind { get; set; } = new();
+
+    /// <summary>跨群共享的成长记忆：说话习惯、偏好、边界与逐渐形成的性格倾向。</summary>
+    public GrowthSettings Growth { get; set; } = new();
 
     public ServerSettings Server { get; set; } = new();
 }
@@ -133,21 +136,194 @@ public sealed class PersonaSettings
 
 public sealed class MindSettings
 {
-    public const int DefaultSelfMemoryLimit = 300;
-    public const int MinSelfMemoryLimit = 100;
-    public const int MaxSelfMemoryLimit = 800;
-
     public bool MoodEnabled { get; set; } = true;
+}
 
-    public bool SelfMemoryEnabled { get; set; } = true;
+public sealed class GrowthSettings
+{
+    public const int MaxDirectionLength = 300;
 
-    /// <summary>专属记忆字数上限（全局共享状态，不能按群覆盖）。</summary>
-    public int SelfMemoryLimit { get; set; } = DefaultSelfMemoryLimit;
+    public const int DefaultEmergingSessions = 2;
+    public const int MinEmergingSessions = 1;
+    public const int MaxEmergingSessions = 20;
 
-    public int EffectiveSelfMemoryLimit => NormalizeSelfMemoryLimit(SelfMemoryLimit);
+    public const int DefaultStableSessions = 4;
+    public const int MinStableSessions = 2;
+    public const int MaxStableSessions = 50;
 
-    public static int NormalizeSelfMemoryLimit(int value) =>
-        value <= 0 ? DefaultSelfMemoryLimit : Math.Clamp(value, MinSelfMemoryLimit, MaxSelfMemoryLimit);
+    public const int DefaultMaxActiveTraits = 16;
+    public const int MinMaxActiveTraits = 1;
+    public const int MaxMaxActiveTraits = 50;
+
+    public const int DefaultMaxStableTraits = 8;
+    public const int MinMaxStableTraits = 1;
+    public const int MaxMaxStableTraits = 30;
+
+    public const int DefaultMaxStableChars = 300;
+    public const int MinMaxStableChars = 50;
+    public const int MaxMaxStableChars = 1000;
+
+    public const int DefaultStableDecayDays = 45;
+    public const int DefaultActiveDecayDays = 30;
+    public const int MinDecayDays = 1;
+    public const int MaxDecayDays = 3650;
+
+    public const int DefaultMaxObservationsPerSummary = 2;
+    public const int MinMaxObservationsPerSummary = 1;
+    public const int MaxMaxObservationsPerSummary = 10;
+
+    public const int DefaultMaxTextChars = 40;
+    public const int MinMaxTextChars = 10;
+    public const int MaxMaxTextChars = 80;
+
+    public const int DefaultMaxQuoteChars = 20;
+    public const int MinMaxQuoteChars = 4;
+    public const int MaxMaxQuoteChars = 60;
+
+    /// <summary>总开关：关闭后不进入提示词、不收集观察；已有条目保留，重新启用后恢复。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>可选的管理员成长方向，只用于引导总结时的观察，不直接写入主提示词。</summary>
+    public string Direction { get; set; } = string.Empty;
+
+    /// <summary>同一模式在多少个不同会话出现后进入“形成中”。</summary>
+    public int EmergingSessions { get; set; } = DefaultEmergingSessions;
+
+    /// <summary>同一模式在多少个不同会话出现后进入“稳定”并注入主提示词。</summary>
+    public int StableSessions { get; set; } = DefaultStableSessions;
+
+    public int MaxActiveTraits { get; set; } = DefaultMaxActiveTraits;
+
+    public int MaxStableTraits { get; set; } = DefaultMaxStableTraits;
+
+    public int MaxStableChars { get; set; } = DefaultMaxStableChars;
+
+    /// <summary>稳定条目多少天没有新证据后降为形成中。</summary>
+    public int StableDecayDays { get; set; } = DefaultStableDecayDays;
+
+    /// <summary>观察中/形成中条目多少天没有新证据后归档。</summary>
+    public int ActiveDecayDays { get; set; } = DefaultActiveDecayDays;
+
+    public int MaxObservationsPerSummary { get; set; } = DefaultMaxObservationsPerSummary;
+
+    /// <summary>单条成长描述的最大字数。</summary>
+    public int MaxTextChars { get; set; } = DefaultMaxTextChars;
+
+    /// <summary>证据原文的最大字数（提示词要求更短，程序校验以此为准）。</summary>
+    public int MaxQuoteChars { get; set; } = DefaultMaxQuoteChars;
+
+    /// <summary>加载旧配置时把越界值夹回允许范围，并修复门槛/上限之间的关系。</summary>
+    public void Normalize()
+    {
+        Direction = (Direction ?? string.Empty).Trim();
+        if (Direction.Length > MaxDirectionLength)
+        {
+            Direction = Direction[..MaxDirectionLength].TrimEnd();
+        }
+
+        EmergingSessions = Math.Clamp(EmergingSessions, MinEmergingSessions, MaxEmergingSessions);
+        StableSessions = Math.Clamp(StableSessions, MinStableSessions, MaxStableSessions);
+        if (StableSessions <= EmergingSessions)
+        {
+            StableSessions = Math.Min(MaxStableSessions, EmergingSessions + 1);
+        }
+
+        MaxActiveTraits = Math.Clamp(MaxActiveTraits, MinMaxActiveTraits, MaxMaxActiveTraits);
+        MaxStableTraits = Math.Clamp(MaxStableTraits, MinMaxStableTraits, MaxMaxStableTraits);
+        if (MaxStableTraits > MaxActiveTraits)
+        {
+            MaxStableTraits = MaxActiveTraits;
+        }
+
+        MaxTextChars = Math.Clamp(MaxTextChars, MinMaxTextChars, MaxMaxTextChars);
+        MaxQuoteChars = Math.Clamp(MaxQuoteChars, MinMaxQuoteChars, MaxMaxQuoteChars);
+        MaxStableChars = Math.Clamp(MaxStableChars, MinMaxStableChars, MaxMaxStableChars);
+        if (MaxStableChars < MaxTextChars)
+        {
+            MaxStableChars = MaxTextChars;
+        }
+
+        StableDecayDays = Math.Clamp(StableDecayDays, MinDecayDays, MaxDecayDays);
+        ActiveDecayDays = Math.Clamp(ActiveDecayDays, MinDecayDays, MaxDecayDays);
+        MaxObservationsPerSummary = Math.Clamp(MaxObservationsPerSummary,
+            MinMaxObservationsPerSummary, MaxMaxObservationsPerSummary);
+    }
+
+    /// <summary>保存前严格校验；返回 null 表示合法。</summary>
+    public string? Validate()
+    {
+        if ((Direction ?? string.Empty).Trim().Length > MaxDirectionLength)
+        {
+            return $"成长方向不能超过 {MaxDirectionLength} 字";
+        }
+
+        if (EmergingSessions is < MinEmergingSessions or > MaxEmergingSessions)
+        {
+            return $"形成中门槛必须在 {MinEmergingSessions}–{MaxEmergingSessions} 个会话之间";
+        }
+
+        if (StableSessions is < MinStableSessions or > MaxStableSessions)
+        {
+            return $"稳定门槛必须在 {MinStableSessions}–{MaxStableSessions} 个会话之间";
+        }
+
+        if (StableSessions <= EmergingSessions)
+        {
+            return "稳定门槛必须大于形成中门槛";
+        }
+
+        if (MaxActiveTraits is < MinMaxActiveTraits or > MaxMaxActiveTraits)
+        {
+            return $"活动条目上限必须在 {MinMaxActiveTraits}–{MaxMaxActiveTraits} 之间";
+        }
+
+        if (MaxStableTraits is < MinMaxStableTraits or > MaxMaxStableTraits)
+        {
+            return $"稳定条目上限必须在 {MinMaxStableTraits}–{MaxMaxStableTraits} 之间";
+        }
+
+        if (MaxStableTraits > MaxActiveTraits)
+        {
+            return "稳定条目上限不能大于活动条目上限";
+        }
+
+        if (MaxStableChars is < MinMaxStableChars or > MaxMaxStableChars)
+        {
+            return $"稳定层总字数上限必须在 {MinMaxStableChars}–{MaxMaxStableChars} 字之间";
+        }
+
+        if (MaxTextChars is < MinMaxTextChars or > MaxMaxTextChars)
+        {
+            return $"单条描述最长字数必须在 {MinMaxTextChars}–{MaxMaxTextChars} 字之间";
+        }
+
+        if (MaxStableChars < MaxTextChars)
+        {
+            return "稳定层总字数上限不能小于单条描述最长字数";
+        }
+
+        if (MaxQuoteChars is < MinMaxQuoteChars or > MaxMaxQuoteChars)
+        {
+            return $"证据原文最长字数必须在 {MinMaxQuoteChars}–{MaxMaxQuoteChars} 字之间";
+        }
+
+        if (StableDecayDays is < MinDecayDays or > MaxDecayDays)
+        {
+            return $"稳定降级天数必须在 {MinDecayDays}–{MaxDecayDays} 天之间";
+        }
+
+        if (ActiveDecayDays is < MinDecayDays or > MaxDecayDays)
+        {
+            return $"观察/形成中归档天数必须在 {MinDecayDays}–{MaxDecayDays} 天之间";
+        }
+
+        if (MaxObservationsPerSummary is < MinMaxObservationsPerSummary or > MaxMaxObservationsPerSummary)
+        {
+            return $"每次总结最多观察数必须在 {MinMaxObservationsPerSummary}–{MaxMaxObservationsPerSummary} 条之间";
+        }
+
+        return null;
+    }
 }
 
 public sealed class ServerSettings
@@ -193,9 +369,8 @@ public static class SettingsStore
             }
 
             settings.Mind ??= new MindSettings();
-            settings.Mind.SelfMemoryLimit = Math.Clamp(
-                settings.Mind.SelfMemoryLimit <= 0 ? MindSettings.DefaultSelfMemoryLimit : settings.Mind.SelfMemoryLimit,
-                MindSettings.MinSelfMemoryLimit, MindSettings.MaxSelfMemoryLimit);
+            settings.Growth ??= new GrowthSettings();
+            settings.Growth.Normalize();
             settings.Persona ??= new PersonaSettings();
             settings.Persona.StanceMode = StancePresets.NormalizeMode(settings.Persona.StanceMode);
 
@@ -213,6 +388,15 @@ public static class SettingsStore
                 MigrateLegacyReplyLength(chat.Parameters);
                 MigrateLegacyImageRecognition(chat.Parameters);
                 RemoveObsoleteParameters(chat.Parameters);
+            }
+
+            // 旧版专属记忆已彻底移除：把遗留字段从 settings.json 中一并清掉。
+            var hadLegacySelfMemory = json.Contains("\"selfMemoryEnabled\"", StringComparison.OrdinalIgnoreCase)
+                                      || json.Contains("\"selfMemoryLimit\"", StringComparison.OrdinalIgnoreCase)
+                                      || json.Contains("\"effectiveSelfMemoryLimit\"", StringComparison.OrdinalIgnoreCase);
+            if (hadLegacySelfMemory)
+            {
+                Save(path, settings);
             }
 
             return settings;

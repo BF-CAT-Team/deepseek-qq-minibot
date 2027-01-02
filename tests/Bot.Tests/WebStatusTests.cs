@@ -122,7 +122,7 @@ public sealed class WebStatusTests
         await using var h = new Harness();
         h.Model.Reply = request =>
             request.Messages[^1].Content.Contains("【任务】", StringComparison.Ordinal)
-                ? "MOOD|普通|1\nSELF_KEEP"
+                ? "MOOD|普通|1"
                 : "好啊，那就这么定了。";
 
         await h.TurnAsync("记住这句话");
@@ -163,7 +163,7 @@ public sealed class WebStatusTests
         await using var h = new Harness();
         h.Model.Reply = request =>
             request.Messages[^1].Content.Contains("【任务】", StringComparison.Ordinal)
-                ? "MOOD|普通|1\nSELF_KEEP\nUPDATE_PERSON|群友01|爱摸鱼，常约饭"
+                ? "MOOD|普通|1\nUPDATE_PERSON|群友01|爱摸鱼，常约饭"
                 : "好啊，那就这么定了。";
 
         await h.TurnAsync("记住我喜欢摸鱼");
@@ -181,7 +181,7 @@ public sealed class WebStatusTests
         Assert.Contains("UPDATE_PERSON|群友01|爱摸鱼，常约饭", summary!.Reply);
         Assert.True(summary.ParseOk);
         Assert.False(summary.IsNone);
-        Assert.Equal(2, summary.Applied); // MOOD + UPDATE_PERSON；SELF_KEEP 不算写入
+        Assert.Equal(2, summary.Applied); // MOOD + UPDATE_PERSON
         Assert.NotNull(summary.BatchId);
         Assert.Contains(summary.AppliedLines, line => line.Contains("UPDATE_PERSON", StringComparison.Ordinal));
 
@@ -192,7 +192,7 @@ public sealed class WebStatusTests
         Assert.Equal(request.Messages[^1].Content, summary.Messages[^1].Content);
         Assert.Contains("【任务】", summary.Messages[^1].Content);
         Assert.Contains("MOOD|", summary.Messages[^1].Content);
-        Assert.Contains("SELF|", summary.Messages[^1].Content);
+        Assert.Contains("GROW_NEW|", summary.Messages[^1].Content);
 
         // 总结说写了什么，记忆库里就该是什么。
         Assert.Equal("爱摸鱼，常约饭", h.Identity.ListActive().Single().MemoryText);

@@ -180,6 +180,7 @@ public sealed class Harness : IAsyncDisposable
         Adapter = new MockChatAdapter();
         Model = new FakeChatModel();
         Mind = new MindStateStore(Db);
+        Growth = new GrowthStore(Db);
 
         var applier = new SummaryApplier(Db, Identity, Events, OpLog, Clock);
         Applier = applier;
@@ -200,6 +201,7 @@ public sealed class Harness : IAsyncDisposable
             new ModelProvider(factory: _ => Model),
             stickers: Stickers,
             mind: Mind,
+            growth: Growth,
             ocr: ocr,
             webSearch: webSearch,
             vision: vision,
@@ -262,6 +264,8 @@ public sealed class Harness : IAsyncDisposable
     public FakeChatModel Model { get; }
 
     public MindStateStore Mind { get; }
+
+    public GrowthStore Growth { get; }
 
     public ChatRuntime Runtime { get; }
 

@@ -21,9 +21,8 @@ public sealed record PromptFramework(
 public sealed record SummaryPromptPreview(
     string Instruction,
     bool MoodEnabled,
-    bool SelfMemoryEnabled,
+    bool GrowthEnabled,
     string Mood,
-    string SelfMemory,
     DateTimeOffset GeneratedAt);
 
 /// <summary>
@@ -39,20 +38,24 @@ public sealed class PromptFrameworkService
     private readonly PromptAssembler _assembler;
     private readonly TokenEstimator _estimator;
     private readonly MindStateStore? _mind;
+    private readonly GrowthStore? _growth;
 
     public PromptFrameworkService(ConfigService config, PromptAssembler assembler, TokenEstimator estimator,
-        MindStateStore? mind = null)
+        MindStateStore? mind = null, GrowthStore? growth = null)
     {
         _config = config;
         _assembler = assembler;
         _estimator = estimator;
         _mind = mind;
+        _growth = growth;
     }
 
     public PromptFramework Build()
     {
         var cfg = _config.ForChat(string.Empty);
         var persona = _config.Raw.Persona;
+        var growthSettings = _config.Raw.Growth;
+        var growthPreview = GrowthPrompt.Preview(growthSettings.Enabled);
 
         // 用一条占位人物/事件让 BuildPrefix 渲染出真实的表头、分隔符和规则文本。
         var person = new PersonRow(
@@ -101,7 +104,8 @@ public sealed class PromptFrameworkService
             new[] { person },
             new[] { item },
             "<上轮摘要>",
-            mindPreview);
+            mindPreview,
+            growth: growthPreview);
         var summaryPrefix = _assembler.BuildPrefix(
             "preview",
             cfg,
@@ -111,7 +115,8 @@ public sealed class PromptFrameworkService
             new[] { item },
             "<上轮摘要>",
             mindPreview,
-            includeTools: false);
+            includeTools: false,
+            growth: growthPreview);
 
         var tail = $"""
             【当前】<时间>｜回复：最多 {cfg.ReplyLength} 字
@@ -131,9 +136,15 @@ public sealed class PromptFrameworkService
 
         var template = SummaryParser.BuildInstruction(
             _config.Raw.Mind.MoodEnabled,
-            _config.Raw.Mind.SelfMemoryEnabled,
-            new MindSnapshot("<当前心情>", 0, null, "<首次总结后生成>", null, 0),
-            _config.Raw.Mind.EffectiveSelfMemoryLimit);
+            new MindSnapshot("<当前心情>", 0, null),
+            growthSettings.Enabled,
+            growthSettings.Enabled
+                ? "当前成长列表（唯一权威版本；框架占位）：\n编号｜状态｜类别｜描述\nT1｜稳定｜习惯｜<逐步形成的说话习惯与性格倾向>" +
+                  (string.IsNullOrWhiteSpace(growthSettings.Direction)
+                      ? string.Empty
+                      : "\n成长方向（管理员设定的长期倾向参考）：" + growthSettings.Direction.Trim())
+                : null,
+            growthSettings);
 
         var coldStart = new[]
         {
@@ -162,14 +173,17 @@ public sealed class PromptFrameworkService
     {
         var generatedAt = now ?? DateTimeOffset.UtcNow;
         var settings = _config.Raw.Mind;
+        var growth = _config.Raw.Growth;
         var snapshot = _mind?.Snapshot(generatedAt)
-                       ?? new MindSnapshot("普通", 0, null, string.Empty, null, 0);
+                       ?? new MindSnapshot("普通", 0, null);
+        var growthState = growth.Enabled
+            ? GrowthPrompt.RenderSummaryState(_growth?.ListActiveForSummary() ?? Array.Empty<GrowthTraitRow>(), growth.Direction)
+            : null;
         return new SummaryPromptPreview(
-            SummaryParser.BuildInstruction(settings.MoodEnabled, settings.SelfMemoryEnabled, snapshot, settings.EffectiveSelfMemoryLimit),
+            SummaryParser.BuildInstruction(settings.MoodEnabled, snapshot, growth.Enabled, growthState, growth),
             settings.MoodEnabled,
-            settings.SelfMemoryEnabled,
+            growth.Enabled,
             snapshot.Mood,
-            settings.SelfMemoryEnabled ? snapshot.SelfMemory : string.Empty,
             generatedAt);
     }
 }

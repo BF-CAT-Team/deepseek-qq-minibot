@@ -76,6 +76,8 @@ public sealed class BotHost : IAsyncDisposable
 
     public MindStateStore Mind { get; private set; } = null!;
 
+    public GrowthStore Growth { get; private set; } = null!;
+
     public ProfileStorage Profile { get; }
 
     public string LogDirectory => Profile.LogDirectory;
@@ -144,6 +146,7 @@ public sealed class BotHost : IAsyncDisposable
         Db.Initialize();
         VisionCache = new VisionCacheStore(Db, Profile.VisionCacheDirectory);
         Mind = new MindStateStore(MindDb);
+        Growth = new GrowthStore(MindDb);
 
         OpLog = new MemoryOpLog(Db);
         Identity = new IdentityService(Db, Config, SystemClock.Instance, OpLog);
@@ -160,7 +163,7 @@ public sealed class BotHost : IAsyncDisposable
         Wal = new WalStore(Db);
         Inspector = new SessionInspector(Db, Sessions, new RequestLogStore(Db), Estimator);
         Assembler = new PromptAssembler(Estimator);
-        Framework = new PromptFrameworkService(Config, Assembler, Estimator, Mind);
+        Framework = new PromptFrameworkService(Config, Assembler, Estimator, Mind, Growth);
 
         var summaryApplier = new SummaryApplier(
             Db, Identity, Events, OpLog, SystemClock.Instance, LoggerFactory.CreateLogger<SummaryApplier>());
@@ -186,6 +189,7 @@ public sealed class BotHost : IAsyncDisposable
             stickers: Stickers,
             memoryView: UnifiedMemory,
             mind: Mind,
+            growth: Growth,
             ocr: Ocr,
             webSearch: _webSearch,
             vision: Vision,

@@ -159,6 +159,7 @@ public sealed class Db : IDisposable
         }
 
         Exec("INSERT OR REPLACE INTO schema_meta(key,value) VALUES('schema_version',@v)", ("@v", Schema.CurrentVersion.ToString()));
+        LegacySelfMemoryCleanup.Run(this);
     }
 
     public int Exec(string sql, params (string Name, object? Value)[] args)

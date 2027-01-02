@@ -24,9 +24,21 @@
     "stanceCustom": ""
   },
   "mind": {
-    "moodEnabled": true,
-    "selfMemoryEnabled": true,
-    "selfMemoryLimit": 300
+    "moodEnabled": true
+  },
+  "growth": {
+    "enabled": true,
+    "direction": "",
+    "emergingSessions": 2,
+    "stableSessions": 4,
+    "maxActiveTraits": 16,
+    "maxStableTraits": 8,
+    "maxStableChars": 300,
+    "stableDecayDays": 45,
+    "activeDecayDays": 30,
+    "maxObservationsPerSummary": 2,
+    "maxTextChars": 40,
+    "maxQuoteChars": 20
   },
   "server": {
     "host": "127.0.0.1",

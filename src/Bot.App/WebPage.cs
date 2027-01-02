@@ -127,6 +127,7 @@ public static class WebPage
   <button data-tab="memory">记忆</button>
   <button data-tab="sim">本地试聊</button>
   <button data-tab="sticker">表情包</button>
+  <button data-tab="growth">成长记忆</button>
   <button data-tab="vision">识图</button>
   <button data-tab="tools">工具</button>
 </nav>
@@ -207,7 +208,7 @@ public static class WebPage
     <div class="card">
       <h2>总结提示词（当前实际内容，只读）</h2>
       <div class="hint" style="margin-top:0">
-        会话结束时追加给模型的最后一条总结指令。这里按当前开关、此刻的全局心情和专属记忆实时生成；
+        会话结束时追加给模型的最后一条总结指令。这里按当前开关、此刻的全局心情和当前成长列表实时生成；
         关闭的模块不会出现在指令里。完整请求结构（含前缀与历史占位）见下方「提示词框架」。
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
@@ -262,43 +263,25 @@ public static class WebPage
       </div>
     </div>
     <div class="card">
-      <h2>心情与专属记忆（跨群共享）</h2>
+      <h2>心情（跨群共享）</h2>
       <div class="hint" style="margin-top:0">
-        所有群共用一份状态；只在每个会话开始时冻结进首轮提示词。专属记忆可以包含逐渐形成的个性与关系自述，但不能覆盖固定人设、立场和规则。关闭某个开关后，它不进入提示词、也不参与总结；已有状态保留。
+        所有群共用一份心情；只在每个会话开始时冻结进首轮提示词。关闭后不进入提示词、也不参与总结；已有状态保留。
       </div>
-      <div class="row">
-        <div>
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-            <input type="checkbox" id="moodEnabled"> 启用心情
-          </label>
-          <div class="hint" id="moodHint"></div>
-          <div style="margin-top:8px">当前：<b id="moodValue">—</b> <span class="hint" id="moodAt" style="margin:0"></span></div>
-          <div class="hint" id="moodGuidance"></div>
-          <button class="ghost" style="margin-top:8px" onclick="clearMind('mood')">重置为普通</button>
-        </div>
-        <div>
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-            <input type="checkbox" id="selfMemoryEnabled"> 启用专属记忆
-          </label>
-          <div class="hint" id="selfMemoryHint"></div>
-          <label for="selfMemoryLimit" style="margin-top:10px">专属记忆上限（字）</label>
-          <input id="selfMemoryLimit" type="number" min="100" max="800" step="50" style="max-width:140px">
-          <div class="hint" id="selfMemoryLimitHint"></div>
-          <div class="hint" id="selfMemoryMeta" style="margin-top:8px"></div>
-          <button class="ghost" style="margin-top:8px" onclick="clearMind('self')">手动清空专属记忆</button>
-          <div class="hint">总结只能保持原样或改写，不能自动清空；只有在这里手动确认才会清空。</div>
-        </div>
-      </div>
-      <label>当前专属记忆（只读，由总结更新）</label>
-      <textarea id="selfMemoryView" rows="5" readonly style="width:100%;background:#0d1116;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:8px 10px;font:inherit"></textarea>
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+        <input type="checkbox" id="moodEnabled"> 启用心情
+      </label>
+      <div class="hint" id="moodHint"></div>
+      <div style="margin-top:8px">当前：<b id="moodValue">—</b> <span class="hint" id="moodAt" style="margin:0"></span></div>
+      <div class="hint" id="moodGuidance"></div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+        <button class="ghost" onclick="clearMind('mood')">重置为普通</button>
         <button class="primary" onclick="saveMindSettings()">保存开关</button>
         <span class="hint" id="mindHint" style="margin:0"></span>
       </div>
     </div>
     <div class="card">
       <h2>参数（改动「破坏缓存」项后会在下次空闲时自动重建会话）</h2>
-      <div class="hint" style="margin-top:0">图片识别参数已移到「识图」页的「识图设置」，表情包参数在「表情包」页的全局设置里修改，工具参数在「工具」页管理。</div>
+      <div class="hint" style="margin-top:0">图片识别参数已移到「识图」页的「识图设置」，表情包参数在「表情包」页的全局设置里修改，成长记忆参数在「成长记忆」页修改，工具参数在「工具」页管理。</div>
       <div id="params"></div>
     </div>
     <button class="primary" onclick="saveParams()">保存参数</button>
@@ -421,6 +404,86 @@ public static class WebPage
       </table>
       <div id="stickerLogPager"></div>
       <div class="hint">「概率不过」= 命中了但骰子没过；「无 msg_id」= 没有可被动回复的消息且主动发送已关闭；「失败」= 上传或发送被 QQ 拒绝，看日志。</div>
+    </div>
+  </section>
+
+  <section id="tab-growth">
+    <div class="card">
+      <h2>成长记忆（跨群共享）</h2>
+      <div class="hint" style="margin-top:0">
+        会话结束时只收集成长观察（证据须来自机器人本会话的真实回复）；同一模式在多个不同会话重复出现后才会晋级。只有“稳定”条目会进入新会话的冻结前缀，自然体现为说话习惯与性格倾向，不覆盖固定人设、立场和规则。关闭后不进入提示词、不收集观察；已有条目保留。
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+        <input type="checkbox" id="growthEnabled"> 启用成长记忆
+      </label>
+      <label for="growthDirection" style="margin-top:10px">成长方向（可选，只用于引导总结时的观察，不直接写入主提示词，最多 300 字）</label>
+      <textarea id="growthDirection" rows="2" maxlength="300" placeholder="例如：可以更活泼、更爱开玩笑，但不要变得刻薄" style="width:100%;background:#0d1116;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:8px 10px;font:inherit"></textarea>
+      <div class="row">
+        <div>
+          <label for="growthEmergingSessions">形成中门槛（不同会话数，1–20）</label>
+          <input id="growthEmergingSessions" type="number" min="1" max="20" step="1">
+        </div>
+        <div>
+          <label for="growthStableSessions">稳定门槛（不同会话数，2–50）</label>
+          <input id="growthStableSessions" type="number" min="2" max="50" step="1">
+        </div>
+        <div>
+          <label for="growthMaxActiveTraits">活动条目上限（1–50）</label>
+          <input id="growthMaxActiveTraits" type="number" min="1" max="50" step="1">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="growthMaxStableTraits">稳定条目上限（1–30）</label>
+          <input id="growthMaxStableTraits" type="number" min="1" max="30" step="1">
+        </div>
+        <div>
+          <label for="growthMaxStableChars">稳定层总字数上限（50–1000）</label>
+          <input id="growthMaxStableChars" type="number" min="50" max="1000" step="10">
+        </div>
+        <div>
+          <label for="growthMaxObservations">每次总结最多观察数（1–10）</label>
+          <input id="growthMaxObservations" type="number" min="1" max="10" step="1">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="growthActiveDecayDays">观察/形成中归档天数（无新证据，1–3650）</label>
+          <input id="growthActiveDecayDays" type="number" min="1" max="3650" step="1">
+        </div>
+        <div>
+          <label for="growthStableDecayDays">稳定降级天数（无新证据，1–3650）</label>
+          <input id="growthStableDecayDays" type="number" min="1" max="3650" step="1">
+        </div>
+        <div>
+          <label for="growthMaxTextChars">单条描述最长字数（10–80）</label>
+          <input id="growthMaxTextChars" type="number" min="10" max="80" step="1">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="growthMaxQuoteChars">证据原文最长字数（4–60）</label>
+          <input id="growthMaxQuoteChars" type="number" min="4" max="60" step="1">
+        </div>
+      </div>
+      <div class="hint">
+        门槛必须满足：稳定门槛 ＞ 形成中门槛；稳定条目上限 ≤ 活动条目上限；稳定层总字数上限 ≥ 单条描述最长字数。修改后保存即可，新设置对之后的总结与趋势判断生效；已经进入活动会话的冻结前缀不会立即改变，已稳定的存量条目也不会因调低上限被自动裁剪，需要时可在下方手动归档。
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+        <button class="primary" onclick="saveGrowthSettings()">保存成长设置</button>
+        <button class="ghost" onclick="clearGrowthMemory()">清空成长记忆</button>
+        <span class="hint" id="growthActionHint" style="margin:0"></span>
+      </div>
+      <div class="hint" id="growthHint" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h2>成长条目与证据</h2>
+      <div class="hint" id="growthStats"></div>
+      <div id="growthTraits" style="margin-top:10px"></div>
+      <details style="margin-top:10px">
+        <summary class="hint" style="cursor:pointer">最近变化记录</summary>
+        <div id="growthHistory" class="hint" style="margin-top:6px"></div>
+      </details>
     </div>
   </section>
 
@@ -563,6 +626,7 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   if(b.dataset.tab==='memory'){loadMergeState();loadPersons();loadEvents();}
   if(b.dataset.tab==='preview'){loadPromptFramework();loadSummaryPrompt();}
   if(b.dataset.tab==='tuning'){loadParams();loadRules();loadStance();loadMind();}
+  if(b.dataset.tab==='growth'){loadGrowth();}
   if(b.dataset.tab==='connect')loadStatus();
   if(b.dataset.tab==='sim'){loadStatus();}
   if(b.dataset.tab==='sticker'){loadStickers();loadStickerSettings();loadStickerLog();}
@@ -1067,7 +1131,7 @@ async function loadSummaryPrompt(){
   try{
     const r=await api('/api/summary-prompt');
     box.textContent=r.instruction||'';
-    meta.textContent=`心情：${r.moodEnabled?'开':'关'} · 专属记忆：${r.selfMemoryEnabled?'开':'关'} · 按当前状态实时生成`;
+    meta.textContent=`心情：${r.moodEnabled?'开':'关'} · 成长记忆：${r.growthEnabled?'开':'关'} · 按当前状态实时生成`;
   }catch(e){
     box.textContent='读取失败：'+e.message;
     meta.textContent='';
@@ -1272,7 +1336,7 @@ async function resetStance(){
   }catch(e){toast('恢复失败：'+e.message);}
 }
 
-// ---------------------------------------------------------------- 全局心情 / 专属记忆
+// ---------------------------------------------------------------- 全局心情 / 成长记忆
 let mindState=null;
 
 async function loadMind(){
@@ -1286,24 +1350,12 @@ async function loadMind(){
 function renderMind(r){
   mindState=r;
   document.getElementById('moodEnabled').checked=!!r.moodEnabled;
-  document.getElementById('selfMemoryEnabled').checked=!!r.selfMemoryEnabled;
   document.getElementById('moodHint').textContent = r.moodEnabled
     ? '已启用：会话开始时读取快照，总结时更新。'
-    : '已停用：保留原值；不进入提示词，也不参与总结。';
-  document.getElementById('selfMemoryHint').textContent = r.selfMemoryEnabled
-    ? '已启用：由总结整段改写，最多 '+r.selfMemoryLimit+' 字。'
     : '已停用：保留原值；不进入提示词，也不参与总结。';
   document.getElementById('moodValue').textContent = r.mood==='普通' ? '普通' : `${r.mood}（${r.intensity}）`;
   document.getElementById('moodAt').textContent = r.moodAt ? '记录于 '+fmtTime(r.moodAt) : '';
   document.getElementById('moodGuidance').textContent = r.moodGuidance||'';
-  const text=r.selfMemory||'';
-  document.getElementById('selfMemoryLimit').value=r.selfMemoryLimit;
-  document.getElementById('selfMemoryLimitHint').textContent =
-    '范围 100–800 字，默认 300；调小时不会自动截断已有内容。' +
-    (text.length>r.selfMemoryLimit ? ` 当前已有 ${text.length} 字超过上限，下一次总结可改写；继续超长会保留旧版。` : '');
-  document.getElementById('selfMemoryView').value = text || '（暂无，首次总结后生成）';
-  document.getElementById('selfMemoryMeta').textContent =
-    `${text.length}/${r.selfMemoryLimit} 字` + (r.selfMemoryUpdatedAt ? ' · 更新于 '+fmtTime(r.selfMemoryUpdatedAt) : ' · 尚未生成');
 }
 
 async function saveMindSettings(){
@@ -1313,32 +1365,160 @@ async function saveMindSettings(){
     const r=await api('/api/mind/settings',{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({
-        moodEnabled:document.getElementById('moodEnabled').checked,
-        selfMemoryEnabled:document.getElementById('selfMemoryEnabled').checked,
-        selfMemoryLimit:Number(document.getElementById('selfMemoryLimit').value)
+        moodEnabled:document.getElementById('moodEnabled').checked
       })
     });
     renderMind(r.mind);
     hint.textContent='已保存；当前会话空闲后重建';
-    toast('心情与专属记忆开关已保存');
+    toast('心情开关已保存');
     await loadPromptFramework();
     await loadSummaryPrompt();
   }catch(e){hint.textContent='保存失败：'+e.message;}
 }
 
 async function clearMind(target){
-  const ask=target==='mood' ? '把全局心情重置为普通？' : '清空全局专属记忆？';
-  if(!confirm(ask)) return;
+  if(!confirm('把全局心情重置为普通？')) return;
   try{
     const r=await api('/api/mind/clear',{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({target})
     });
     renderMind(r.mind);
-    toast(target==='mood'?'已重置为普通':'已清空专属记忆');
+    toast('已重置为普通');
     await loadPromptFramework();
     await loadSummaryPrompt();
   }catch(e){toast('操作失败：'+e.message);}
+}
+
+let growthState=null;
+
+async function loadGrowth(){
+  try{
+    renderGrowth(await api('/api/growth'));
+  }catch(e){
+    document.getElementById('growthHint').textContent='读取失败：'+e.message;
+  }
+}
+
+function growthTraitHtml(t){
+  const active = t.status!=='retired';
+  const evidence = (t.evidence||[]).map(e=>`<div>“${esc(e.quote)}” <span class="hint">${esc(fmtTime(e.at))}</span></div>`).join('');
+  const evidenceBlock = evidence
+    ? `<details style="margin-top:4px"><summary class="hint" style="cursor:pointer">证据原文 (${t.evidence.length})</summary><div class="hint">${evidence}</div></details>`
+    : '';
+  const buttons = active
+    ? `<button class="ghost" style="padding:2px 8px" onclick="pinGrowth(${t.id}, ${!t.pinned})">${t.pinned?'取消钉选':'钉选'}</button>
+       <button class="ghost" style="padding:2px 8px" onclick="editGrowth(${t.id})">修改</button>
+       <button class="ghost" style="padding:2px 8px" onclick="retireGrowth(${t.id})">归档</button>`
+    : '';
+  return `<div style="border:1px solid var(--line);border-radius:7px;padding:8px 10px;margin-bottom:6px">
+    <div><b>T${t.id}</b> <span class="hint">${esc(t.categoryLabel)} · ${esc(t.statusLabel)} · 出现 ${t.distinctSessions}/${growthState.stableSessions} 个会话${t.pinned?' · 已钉选':''}</span></div>
+    <div style="margin-top:4px">${esc(t.text)}</div>
+    <div class="hint">首次 ${esc(fmtTime(t.firstSeenAt))} · 最近 ${esc(fmtTime(t.lastSeenAt))}</div>
+    ${evidenceBlock}
+    <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${buttons}</div>
+  </div>`;
+}
+
+function renderGrowth(g){
+  growthState=g;
+  document.getElementById('growthEnabled').checked=!!g.enabled;
+  document.getElementById('growthDirection').value=g.direction||'';
+  const numberFields=[
+    ['growthEmergingSessions','emergingSessions'],
+    ['growthStableSessions','stableSessions'],
+    ['growthMaxActiveTraits','maxActiveTraits'],
+    ['growthMaxStableTraits','maxStableTraits'],
+    ['growthMaxStableChars','maxStableChars'],
+    ['growthMaxObservations','maxObservationsPerSummary'],
+    ['growthActiveDecayDays','activeDecayDays'],
+    ['growthStableDecayDays','stableDecayDays'],
+    ['growthMaxTextChars','maxTextChars'],
+    ['growthMaxQuoteChars','maxQuoteChars']
+  ];
+  for(const [id,key] of numberFields){
+    document.getElementById(id).value=g[key]??'';
+  }
+  document.getElementById('growthHint').textContent = g.enabled
+    ? '已启用：只收集本会话机器人真实回复中的表现作为证据。'
+    : '已停用：保留已有条目，不进入提示词，也不收集新的成长观察。';
+  document.getElementById('growthStats').textContent =
+    `稳定 ${g.stableCount}/${g.maxStableTraits} 条，${g.stableChars}/${g.maxStableChars} 字；形成中门槛 ≥${g.emergingSessions} 个不同会话，稳定门槛 ≥${g.stableSessions} 个不同会话；观察/形成中 ${g.activeDecayDays} 天无新证据归档，稳定 ${g.stableDecayDays} 天无新证据降级；每次总结最多保留 ${g.maxObservationsPerSummary} 条观察。`;
+  const order={stable:0,emerging:1,candidate:2,retired:3};
+  const traits=(g.traits||[]).slice().sort((a,b)=>(order[a.status]-order[b.status])||(a.id-b.id));
+  document.getElementById('growthTraits').innerHTML = traits.length
+    ? traits.map(growthTraitHtml).join('')
+    : '<div class="hint">（暂无成长条目；在会话结束总结时会开始观察。）</div>';
+  const history=(g.history||[]).map(h=>
+    `<div>T${h.traitId??'—'} · ${esc(h.actionLabel)} · ${esc(h.before??'—')} → ${esc(h.after??'—')} · ${esc(fmtTime(h.at))}</div>`).join('');
+  document.getElementById('growthHistory').innerHTML = history || '<div>（暂无变化记录）</div>';
+}
+
+async function saveGrowthSettings(){
+  const hint=document.getElementById('growthActionHint');
+  hint.textContent='保存中…';
+  try{
+    const r=await api('/api/growth/settings',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        enabled:document.getElementById('growthEnabled').checked,
+        direction:document.getElementById('growthDirection').value,
+        emergingSessions:Number(document.getElementById('growthEmergingSessions').value),
+        stableSessions:Number(document.getElementById('growthStableSessions').value),
+        maxActiveTraits:Number(document.getElementById('growthMaxActiveTraits').value),
+        maxStableTraits:Number(document.getElementById('growthMaxStableTraits').value),
+        maxStableChars:Number(document.getElementById('growthMaxStableChars').value),
+        stableDecayDays:Number(document.getElementById('growthStableDecayDays').value),
+        activeDecayDays:Number(document.getElementById('growthActiveDecayDays').value),
+        maxObservationsPerSummary:Number(document.getElementById('growthMaxObservations').value),
+        maxTextChars:Number(document.getElementById('growthMaxTextChars').value),
+        maxQuoteChars:Number(document.getElementById('growthMaxQuoteChars').value)
+      })
+    });
+    renderGrowth(r.growth);
+    hint.textContent='已保存';
+    toast('成长设置已保存');
+    await loadPromptFramework();
+    await loadSummaryPrompt();
+  }catch(e){hint.textContent='保存失败：'+e.message;}
+}
+
+async function growthAction(path, body, okMsg){
+  const hint=document.getElementById('growthActionHint');
+  hint.textContent='处理中…';
+  try{
+    const r=await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    renderGrowth(r.growth);
+    hint.textContent=okMsg;
+    toast(okMsg);
+    await loadPromptFramework();
+    await loadSummaryPrompt();
+  }catch(e){
+    hint.textContent='操作失败：'+e.message;
+    toast('操作失败：'+e.message);
+  }
+}
+
+async function pinGrowth(id, pinned){
+  await growthAction('/api/growth/pin',{id,pinned}, pinned?'已钉选':'已取消钉选');
+}
+
+async function editGrowth(id){
+  const t=(growthState?.traits||[]).find(x=>x.id===id);
+  const max=growthState?.maxTextChars||40;
+  const text=prompt(`修改成长条目（2–${max} 字）：`, t?t.text:'');
+  if(text===null) return;
+  await growthAction('/api/growth/edit',{id,text},'已修改');
+}
+
+async function retireGrowth(id){
+  if(!confirm('归档这条成长条目？归档后不再进入提示词，历史仍保留。')) return;
+  await growthAction('/api/growth/retire',{id},'已归档');
+}
+
+async function clearGrowthMemory(){
+  if(!confirm('清空全部成长记忆（条目、证据和历史）？此操作不可恢复。')) return;
+  await growthAction('/api/growth/clear',{},'已清空成长记忆');
 }
 
 // ---------------------------------------------------------------- 分页（人物 / 事件 / 表情包命中）

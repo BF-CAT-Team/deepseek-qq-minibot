@@ -54,7 +54,7 @@ public static class ParamDoc
         b.AppendLine("| 配置页 `http://127.0.0.1:8765` | 所有人（推荐） | 双击 exe 后自动打开；改完点保存，除少数项外**不用重启** |");
         b.AppendLine("| `data\\settings.json` | 想批量改 / 备份的人 | 明文 JSON；程序退出时不要手改，改完重启 |");
         b.AppendLine("| 数据库 `data\\bot.db` | 排查问题 | `chat_state` 表存每群的上轮摘要与冷却时间；不要手改 |");
-        b.AppendLine("| 数据库 `data\\mind.db` | 排查问题 | 官方 QQ 与 SnowLuma 共用的全局心情 / 专属记忆；`mind_history` 保留修改前后记录，Mock 使用自己的隔离库 |");
+        b.AppendLine("| 数据库 `data\\mind.db` | 排查问题 | 官方 QQ 与 SnowLuma 共用的全局心情 / 成长记忆；`mind_history` 保留心情历史，`growth_*` 保存成长条目、证据与变化记录；Mock 使用自己的隔离库 |");
         b.AppendLine();
         b.AppendLine("`settings.json` 里同时存着 **AppID / AppSecret / API Key 的明文**。把这个文件夹发给别人之前，"
                         + "先删掉 `data\\settings.json`（或整个 `data\\`），让对方重新填。");
@@ -117,9 +117,21 @@ public static class ParamDoc
         b.AppendLine("    \"stanceCustom\": \"\"              // 自定义立场正文；仅 stanceMode=custom 时生效");
         b.AppendLine("  },");
         b.AppendLine("  \"mind\": {                       // 跨群共享；关闭后不进提示词、不参与总结，状态保留");
-        b.AppendLine("    \"moodEnabled\": true,");
-        b.AppendLine("    \"selfMemoryEnabled\": true,");
-        b.AppendLine("    \"selfMemoryLimit\": 300         // 专属记忆上限（100–800 字）；可含逐渐形成的个性，不能覆盖固定人设");
+        b.AppendLine("    \"moodEnabled\": true");
+        b.AppendLine("  },");
+        b.AppendLine("  \"growth\": {                     // 跨群共享的成长记忆：只收集观察，稳定后才进入新会话前缀");
+        b.AppendLine("    \"enabled\": true,");
+        b.AppendLine("    \"direction\": \"\",              // 可选成长方向（≤300 字），只引导总结观察，不直接写入主提示词");
+        b.AppendLine("    \"emergingSessions\": 2,         // 形成中门槛：不同会话数；1–20");
+        b.AppendLine("    \"stableSessions\": 4,           // 稳定门槛：不同会话数；2–50，须大于形成中门槛");
+        b.AppendLine("    \"maxActiveTraits\": 16,         // 活动条目上限；1–50");
+        b.AppendLine("    \"maxStableTraits\": 8,          // 稳定条目上限；1–30，不能大于活动上限");
+        b.AppendLine("    \"maxStableChars\": 300,         // 稳定层总字数上限；50–1000，不能小于单条描述上限");
+        b.AppendLine("    \"stableDecayDays\": 45,         // 稳定多少天无新证据降为形成中；1–3650");
+        b.AppendLine("    \"activeDecayDays\": 30,         // 观察/形成中多少天无新证据归档；1–3650");
+        b.AppendLine("    \"maxObservationsPerSummary\": 2, // 每次总结最多接收多少条观察；1–10");
+        b.AppendLine("    \"maxTextChars\": 40,            // 单条成长描述最长字数；10–80");
+        b.AppendLine("    \"maxQuoteChars\": 20             // 证据原文最长字数；4–60");
         b.AppendLine("  },");
         b.AppendLine("  \"server\": { \"host\": \"127.0.0.1\", \"port\": 8765, \"openBrowserOnStart\": true },");
         b.AppendLine("  \"chats\": {                      // 按群覆盖，键是 chat_id");
